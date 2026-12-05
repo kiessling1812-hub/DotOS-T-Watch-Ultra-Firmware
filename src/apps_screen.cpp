@@ -72,6 +72,7 @@ void world_clock_screen_show();
 void sun_moon_screen_show();
 void health_screen_show();
 void flashlight_screen_show();
+void http_requests_show();
 void settings_screen_show();
 
 static const lv_color_t AW   = lv_color_hex(0xFFFFFF);            // title text
@@ -137,6 +138,7 @@ const Entry ENTRIES[] = {
     L("Find",             CAT_APPS, find_screen_show),
     L("HexHound",         CAT_APPS, pet_screen_show),
     L("Flashlight",       CAT_APPS, flashlight_screen_show),
+    L("HTTP Requests",    CAT_APPS, http_requests_show),
     L("Meshtastic",       CAT_COMMS, meshtastic_screen_show),
     L("Pager 13:37",      CAT_COMMS, pager_screen_show),
     L("LoRa APRS",        CAT_COMMS, aprs_screen_show),
