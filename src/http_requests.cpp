@@ -29,23 +29,28 @@ void clock_screen_show();
 void ui_keep_awake(bool on);
 
 // ---- config ----------------------------------------------------------------
-static const char    *RQ_FILE       = "/HttpRequests/requests.txt";
-static const char    *RQ_TMP        = "/HttpRequests/requests.new";
-static const int      RQ_MAX        = 16;
-static const size_t   RQ_MAX_FILE   = 8192;   // biggest list we accept
-static const uint32_t RQ_BT_WAIT_MS = 4000;   // time for BLE to shut down
-static const uint32_t RQ_JOIN_MS    = 15000;  // WiFi association timeout
-static const int      RQ_UPDATE_ROW = -1;     // row id of "Update list"
+static const char    *RQ_FILE        = "/HttpRequests/requests.txt";
+static const char    *RQ_TMP         = "/HttpRequests/requests.new";
+static const int      RQ_MAX         = 16;
+static const size_t   RQ_MAX_FILE    = 8192;  // biggest list we accept
+static const uint32_t RQ_BT_WAIT_MS  = 4000;  // time for BLE to shut down
+static const uint32_t RQ_JOIN_MS     = 15000; // WiFi association timeout
+static const int      RQ_UPDATE_ROW  = -1;    // row id of "Update list"
+static const uint32_t FX_FRAME_MS    = 90;    // animation speed
+static const int      FX_BLINKS      = 3;     // ACCESS GRANTED/DENIED flashes
+static const int      FX_HOLD_FRAMES = 20;    // verdict stays ~2 s, then closes
 
 // Our own error codes (HTTPClient uses -1..-11)
 static const int E_BAD_URL  = -1000;
 static const int E_BAD_LIST = -1001;
 static const int E_SD_WRITE = -1002;
 
-static const lv_color_t C_OK   = lv_color_hex(0x33CC66);
-static const lv_color_t C_WARN = lv_color_hex(0xFFCC00);
-static const lv_color_t C_ERR  = lv_color_hex(0xE02020);
-static const lv_color_t C_DIM  = lv_color_hex(0x9A9A9A);
+static const lv_color_t C_OK       = lv_color_hex(0x33CC66);
+static const lv_color_t C_ERR      = lv_color_hex(0xE02020);
+static const lv_color_t C_DIM      = lv_color_hex(0x9A9A9A);
+static const lv_color_t C_SYNC     = lv_color_hex(0xFFCC00);
+static const lv_color_t C_RAIN     = lv_color_hex(0x0E6B2E);
+static const lv_color_t C_RAIN_ERR = lv_color_hex(0x6B0E0E);
 
 struct HttpReq {
     char name[32];
@@ -65,13 +70,31 @@ enum RqState { RQ_IDLE, RQ_WAIT_BT, RQ_JOINING };
 static RqState        s_state     = RQ_IDLE;
 static const HttpReq *s_cur       = nullptr;   // request being sent
 static bool           s_is_update = false;
+static bool           s_sending   = false;     // HTTP call in progress
 static uint32_t       s_t0        = 0;
 static bool           s_was_daily = false;
 
-static lv_obj_t   *s_screen = nullptr;
-static lv_obj_t   *s_status = nullptr;
-static lv_obj_t   *s_list   = nullptr;
-static lv_timer_t *s_timer  = nullptr;
+// animation state
+static uint32_t s_frame = 0;
+static int      s_blink = 0;   // remaining show/hide toggles of the verdict
+static int      s_hold  = 0;   // frames left before the overlay closes
+
+// hex rain
+static const int RAIN_ROWS = 24;
+static const int RAIN_ROW_LEN = 36;              // "XX " x 12, last space -> '\0'
+static char s_rain_buf[RAIN_ROWS][RAIN_ROW_LEN];
+static char s_rain_txt[RAIN_ROWS * RAIN_ROW_LEN + 8];
+
+static lv_obj_t   *s_screen   = nullptr;
+static lv_obj_t   *s_status   = nullptr;
+static lv_obj_t   *s_list     = nullptr;
+static lv_obj_t   *s_fx       = nullptr;   // full-screen overlay
+static lv_obj_t   *s_rain     = nullptr;
+static lv_obj_t   *s_box      = nullptr;
+static lv_obj_t   *s_fx_title = nullptr;
+static lv_obj_t   *s_fx_bar   = nullptr;
+static lv_timer_t *s_timer    = nullptr;
+static lv_timer_t *s_fx_timer = nullptr;
 
 static void build_list();
 
@@ -97,6 +120,123 @@ static void set_status(const char *txt, lv_color_t col)
     if (!s_status) return;
     lv_label_set_text(s_status, txt);
     lv_obj_set_style_text_color(s_status, col, LV_PART_MAIN);
+}
+
+// ---- full-screen hacker animation ----------------------------------------------
+static void rain_fill_row(char *row)
+{
+    char *p = row;
+    for (int i = 0; i < 12; i++)
+        p += snprintf(p, RAIN_ROW_LEN - (p - row), i < 11 ? "%02X " : "%02X",
+                      (unsigned)random(256));
+}
+
+static void rain_render()
+{
+    char *p = s_rain_txt;
+    for (int i = 0; i < RAIN_ROWS; i++) {
+        size_t n = strlen(s_rain_buf[i]);
+        memcpy(p, s_rain_buf[i], n);
+        p += n;
+        *p++ = '\n';
+    }
+    *p = '\0';
+    lv_label_set_text_static(s_rain, s_rain_txt);
+    lv_obj_invalidate(s_rain);
+}
+
+static void rain_step()   // new row appears on top, everything falls down
+{
+    memmove(s_rain_buf[1], s_rain_buf[0], (RAIN_ROWS - 1) * RAIN_ROW_LEN);
+    rain_fill_row(s_rain_buf[0]);
+    rain_render();
+}
+
+static void fx_open()
+{
+    s_blink = 0;
+    s_hold  = 0;
+    for (int i = 0; i < RAIN_ROWS; i++) rain_fill_row(s_rain_buf[i]);
+    rain_render();
+    lv_obj_set_style_text_color(s_rain, C_RAIN, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_box, C_OK, LV_PART_MAIN);
+    lv_obj_set_style_text_font(s_fx_title, theme_text_font(20), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_fx_title, C_OK, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_fx_bar, C_OK, LV_PART_MAIN);
+    lv_obj_clear_flag(s_fx_title, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_clear_flag(s_fx, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(s_fx);
+}
+
+static void fx_close()
+{
+    s_blink = 0;
+    s_hold  = 0;
+    if (s_fx) lv_obj_add_flag(s_fx, LV_OBJ_FLAG_HIDDEN);
+}
+
+static void fx_verdict(bool ok, const char *result)
+{
+    lv_color_t col = ok ? C_OK : C_ERR;
+    lv_obj_set_style_text_font(s_fx_title, &lv_font_montserrat_32, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_fx_title, col, LV_PART_MAIN);
+    lv_label_set_text(s_fx_title, ok ? "ACCESS GRANTED" : "ACCESS DENIED");
+    lv_obj_set_style_text_color(s_fx_bar, col, LV_PART_MAIN);
+    lv_label_set_text(s_fx_bar, result);
+    lv_obj_set_style_border_color(s_box, col, LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_rain, ok ? C_RAIN : C_RAIN_ERR, LV_PART_MAIN);
+    lv_obj_clear_flag(s_fx_title, LV_OBJ_FLAG_HIDDEN);
+    s_blink = FX_BLINKS * 2;
+}
+
+// Phase line + bouncing scanner bar in the centre box.
+static void render_fx()
+{
+    if (s_state == RQ_IDLE) return;
+
+    const char *phase =
+        s_sending              ? (s_is_update ? "DOWNLOADING INTEL" : "CONTACTING HQ") :
+        s_state == RQ_WAIT_BT  ? "SILENCING BLUETOOTH" :
+                                 "BREACHING WIFI";
+
+    if (s_frame % 2 == 0) rain_step();
+
+    char t[48];
+    snprintf(t, sizeof t, "> %s%.*s", phase, (int)((s_frame / 4) % 4), "...");
+    lv_label_set_text(s_fx_title, t);
+
+    const int W = 14, B = 3;                 // bar width, block width
+    int span = W - B;
+    int pos  = (int)(s_frame % (2 * span));
+    if (pos > span) pos = 2 * span - pos;    // bounce back and forth
+    char bar[W + 3];
+    bar[0] = '[';
+    for (int i = 0; i < W; i++) bar[i + 1] = (i >= pos && i < pos + B) ? '#' : '.';
+    bar[W + 1] = ']';
+    bar[W + 2] = '\0';
+    lv_label_set_text(s_fx_bar, bar);
+}
+
+static void on_fx(lv_timer_t *)
+{
+    if (s_state != RQ_IDLE) {          // working: animate
+        s_frame++;
+        render_fx();
+        return;
+    }
+    if (s_blink > 0) {                 // finished: flash the verdict
+        s_blink--;
+        if (s_blink % 2) lv_obj_add_flag(s_fx_title, LV_OBJ_FLAG_HIDDEN);
+        else             lv_obj_clear_flag(s_fx_title, LV_OBJ_FLAG_HIDDEN);
+        if (s_blink == 0) s_hold = FX_HOLD_FRAMES;
+        return;
+    }
+    if (s_hold > 0 && --s_hold == 0) fx_close();
+}
+
+static void on_fx_click(lv_event_t *)
+{
+    if (s_state == RQ_IDLE) fx_close();   // tap closes the verdict early
 }
 
 // ---- file --------------------------------------------------------------------
@@ -202,31 +342,35 @@ static int do_http(const HttpReq &r, bool save_as_list)
 }
 
 // ---- radio lifecycle -----------------------------------------------------------
-// Always runs at the end: WiFi off, notifications back on if they were on.
-static void finish(const char *result, lv_color_t col)
+// Always runs at the end: WiFi off, notifications back on, verdict on screen.
+static void finish(const char *result, bool ok)
 {
     WiFi.disconnect(true);
     WiFi.mode(WIFI_OFF);
 
     char txt[200];
-    snprintf(txt, sizeof txt, "%s", result);
+    snprintf(txt, sizeof txt, "%s\n%s", ok ? "ACCESS GRANTED" : "ACCESS DENIED", result);
     if (s_was_daily) {
         ModeAction a = device_mode_set(DeviceMode::DailyWear);
         if (a != ModeAction::StartNotifications && a != ModeAction::NoChange)
-            strncat(txt, "\n(turn notifications back on in the shade)",
+            strncat(txt, "\n(notifications: turn on in shade)",
                     sizeof txt - strlen(txt) - 1);
     }
-    set_status(txt, col);
 
     s_state     = RQ_IDLE;
     s_cur       = nullptr;
     s_is_update = false;
+    s_sending   = false;
     ui_keep_awake(false);
+
+    set_status(txt, ok ? C_OK : C_ERR);   // stays above the list after the overlay
+    fx_verdict(ok, result);
 }
 
 static void start(int i)
 {
     if (s_state != RQ_IDLE) return;
+    fx_close();
 
     if (i == RQ_UPDATE_ROW) {
         if (!s_list_url[0]) return;
@@ -260,11 +404,12 @@ static void start(int i)
     s_was_daily = device_mode_is_daily_wear();
     if (s_was_daily) device_mode_set(DeviceMode::FieldTool);
 
-    char txt[96];
-    snprintf(txt, sizeof txt, "%s\nswitching radio...", s_cur->name);
-    set_status(txt, C_WARN);
-    s_state = RQ_WAIT_BT;
-    s_t0    = millis();
+    s_state   = RQ_WAIT_BT;
+    s_sending = false;
+    s_frame   = 0;
+    s_t0      = millis();
+    fx_open();
+    render_fx();
 }
 
 static void on_tick(lv_timer_t *)
@@ -278,18 +423,16 @@ static void on_tick(lv_timer_t *)
         // WiFi.mode() hangs forever while the BT controller is up: wait for it.
         if (esp_bt_controller_get_status() == ESP_BT_CONTROLLER_STATUS_ENABLED) {
             if (millis() - s_t0 < RQ_BT_WAIT_MS) return;
-            finish("Bluetooth is busy.\nTurn off BLE detectors, retry.", C_ERR);
+            finish("Bluetooth is busy", false);
             return;
         }
 #endif
         if (!WiFi.mode(WIFI_STA) || WiFi.getMode() != WIFI_MODE_STA) {
-            finish("WiFi could not start\n(low memory? reboot)", C_ERR);
+            finish("WiFi could not start", false);
             return;
         }
         if (s_pw[0]) WiFi.begin(s_ssid, s_pw);
         else         WiFi.begin(s_ssid);
-        snprintf(txt, sizeof txt, "%s\nconnecting to %s...", r.name, s_ssid);
-        set_status(txt, C_WARN);
         s_state = RQ_JOINING;
         s_t0    = millis();
         return;
@@ -297,10 +440,9 @@ static void on_tick(lv_timer_t *)
 
     if (s_state == RQ_JOINING) {
         if (WiFi.status() == WL_CONNECTED) {
-            snprintf(txt, sizeof txt, "%s\n%s", r.name,
-                     s_is_update ? "downloading..." : "sending...");
-            set_status(txt, C_WARN);
-            lv_refr_now(NULL);   // show the status before the blocking call
+            s_sending = true;
+            render_fx();
+            lv_refr_now(NULL);   // show "CONTACTING HQ" before the blocking call
 
             int  code = do_http(r, s_is_update);
             bool ok   = code >= 200 && code < 300;
@@ -308,24 +450,23 @@ static void on_tick(lv_timer_t *)
             if (s_is_update && ok) {
                 load_file();     // s_cur points to s_update, not into s_req: safe
                 build_list();
-                snprintf(txt, sizeof txt, "List updated\n%d requests", s_req_n);
+                snprintf(txt, sizeof txt, "list updated: %d", s_req_n);
             } else if (ok)
-                snprintf(txt, sizeof txt, "%s\nOK %d", r.name, code);
+                snprintf(txt, sizeof txt, "OK %d", code);
             else if (code > 0)
-                snprintf(txt, sizeof txt, "%s\nHTTP %d", r.name, code);
+                snprintf(txt, sizeof txt, "HTTP %d", code);
             else if (code == E_BAD_URL)
-                snprintf(txt, sizeof txt, "%s\nbad URL", r.name);
+                snprintf(txt, sizeof txt, "bad URL");
             else if (code == E_BAD_LIST)
-                snprintf(txt, sizeof txt, "%s\nnot a valid list,\nold list kept", r.name);
+                snprintf(txt, sizeof txt, "bad list, old one kept");
             else if (code == E_SD_WRITE)
-                snprintf(txt, sizeof txt, "%s\nSD write failed", r.name);
+                snprintf(txt, sizeof txt, "SD write failed");
             else
-                snprintf(txt, sizeof txt, "%s\n%s", r.name,
-                         HTTPClient::errorToString(code).c_str());
-            finish(txt, ok ? C_OK : C_ERR);
+                snprintf(txt, sizeof txt, "%s", HTTPClient::errorToString(code).c_str());
+            finish(txt, ok);
         } else if (millis() - s_t0 > RQ_JOIN_MS) {
-            snprintf(txt, sizeof txt, "%s\nWiFi: can't join %s", r.name, s_ssid);
-            finish(txt, C_ERR);
+            snprintf(txt, sizeof txt, "can't join %s", s_ssid);
+            finish(txt, false);
         }
     }
 }
@@ -335,6 +476,7 @@ static void on_row(lv_event_t *e) { start((int)(intptr_t)lv_event_get_user_data(
 
 static void on_gesture(lv_event_t *e)
 {
+    if (s_state != RQ_IDLE) return;   // don't leave mid-request
     lv_dir_t dir = lv_indev_get_gesture_dir(lv_event_get_indev(e));
     if (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT) clock_screen_show();
 }
@@ -380,8 +522,54 @@ static void build_list()
         lv_label_set_text(l, "No requests.\n\nPut a file on the SD card:\n/HttpRequests/requests.txt");
         return;
     }
-    if (s_list_url[0]) make_row("Update list", "SYNC", C_WARN, RQ_UPDATE_ROW);
+    if (s_list_url[0]) make_row("Update list", "SYNC", C_SYNC, RQ_UPDATE_ROW);
     for (int i = 0; i < s_req_n; i++) make_row(s_req[i].name, s_req[i].method, C_DIM, i);
+}
+
+static void create_fx_layer()
+{
+    s_fx = lv_obj_create(s_screen);
+    lv_obj_remove_style_all(s_fx);
+    lv_obj_set_size(s_fx, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(s_fx, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_fx, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(s_fx, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(s_fx, LV_OBJ_FLAG_CLICKABLE);       // swallow taps
+    lv_obj_add_event_cb(s_fx, on_fx_click, LV_EVENT_CLICKED, NULL);
+
+    s_rain = lv_label_create(s_fx);
+    lv_obj_set_width(s_rain, LV_PCT(100));
+    lv_obj_set_style_text_font(s_rain, theme_text_font(16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_rain, C_RAIN, LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_rain, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(s_rain, LV_ALIGN_TOP_MID, 0, 0);
+
+    s_box = lv_obj_create(s_fx);
+    lv_obj_remove_style_all(s_box);
+    lv_obj_set_size(s_box, 360, 150);
+    lv_obj_center(s_box);
+    lv_obj_set_style_bg_color(s_box, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_box, LV_OPA_90, LV_PART_MAIN);
+    lv_obj_set_style_border_width(s_box, 2, LV_PART_MAIN);
+    lv_obj_set_style_border_color(s_box, C_OK, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_box, 8, LV_PART_MAIN);
+    lv_obj_clear_flag(s_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(s_box, LV_OBJ_FLAG_CLICKABLE);
+
+    s_fx_title = lv_label_create(s_box);
+    lv_obj_set_style_text_font(s_fx_title, theme_text_font(20), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_fx_title, C_OK, LV_PART_MAIN);
+    lv_obj_align(s_fx_title, LV_ALIGN_TOP_MID, 0, 30);
+
+    s_fx_bar = lv_label_create(s_box);
+    lv_obj_set_width(s_fx_bar, 330);
+    lv_label_set_long_mode(s_fx_bar, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(s_fx_bar, theme_text_font(20), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_fx_bar, C_OK, LV_PART_MAIN);
+    lv_obj_set_style_text_align(s_fx_bar, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_obj_align(s_fx_bar, LV_ALIGN_BOTTOM_MID, 0, -30);
+
+    lv_obj_add_flag(s_fx, LV_OBJ_FLAG_HIDDEN);
 }
 
 void http_requests_create()
@@ -398,7 +586,7 @@ void http_requests_create()
     lv_label_set_text(hdr, "HTTP REQUESTS");
     lv_obj_align(hdr, LV_ALIGN_TOP_MID, 0, 26);
 
-    // Result area: "OK 200", "HTTP 404", errors...
+    // Status line (last result, errors)
     s_status = lv_label_create(s_screen);
     lv_obj_set_width(s_status, 330);
     lv_label_set_long_mode(s_status, LV_LABEL_LONG_WRAP);
@@ -408,8 +596,8 @@ void http_requests_create()
 
     s_list = lv_obj_create(s_screen);
     lv_obj_remove_style_all(s_list);
-    lv_obj_set_size(s_list, 344, 330);
-    lv_obj_align(s_list, LV_ALIGN_TOP_MID, 0, 140);
+    lv_obj_set_size(s_list, 344, 320);
+    lv_obj_align(s_list, LV_ALIGN_TOP_MID, 0, 150);
     lv_obj_set_style_pad_all(s_list, 2, LV_PART_MAIN);
     lv_obj_set_style_pad_row(s_list, 8, LV_PART_MAIN);
     lv_obj_set_style_pad_bottom(s_list, 40, LV_PART_MAIN);
@@ -419,13 +607,17 @@ void http_requests_create()
     lv_obj_set_scrollbar_mode(s_list, LV_SCROLLBAR_MODE_OFF);
     lv_obj_add_flag(s_list, LV_OBJ_FLAG_GESTURE_BUBBLE);
 
-    s_timer = lv_timer_create(on_tick, 200, NULL);
+    create_fx_layer();   // last, so it sits on top of everything
+
+    s_timer    = lv_timer_create(on_tick, 200, NULL);
+    s_fx_timer = lv_timer_create(on_fx, FX_FRAME_MS, NULL);
 }
 
 void http_requests_show()
 {
     if (!s_screen) http_requests_create();
     if (s_state == RQ_IDLE) {          // re-read the file each time: it may have changed
+        fx_close();
         load_file();
         build_list();
         if (s_ssid[0]) {
