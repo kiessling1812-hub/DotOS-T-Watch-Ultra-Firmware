@@ -1,0 +1,6 @@
+# DotOS HTTP requests. One per line:  Name | METHOD | URL | optional body
+wifi = FRITZ!Box 5590 LA
+PC test | GET | http://192.168.178.20:8000/
+PC test 1 | GET | http://192.168.178.20:8000/
+PC test 2 | GET | http://192.168.178.20:8000/
+list = http://192.168.178.20:8000/requests.txt

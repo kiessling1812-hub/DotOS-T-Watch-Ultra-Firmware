@@ -3,6 +3,9 @@
 // File format (/HttpRequests/requests.txt), one item per line, '#' = comment:
 //   wifi = MyHomeWiFi                     <- network to use (password comes from
 //                                            /Settings/wifi_passwords.txt)
+//   list = http://192.168.1.50:8000/requests.txt
+//                                         <- optional: "Update list" downloads a
+//                                            fresh copy of this file from here
 //   PC test | GET  | http://192.168.1.50:8000/
 //   Lamp on | POST | http://192.168.1.10:8123/api/webhook/lamp | {"on":true}
 #include "http_requests.h"
@@ -10,6 +13,7 @@
 #include "wifi_pass_store.h"
 #include "device_mode.h"
 #include "radio_coexist.h"
+#include "usb_sd.h"
 #include <LilyGoLib.h>
 #include <SD.h>
 #include <WiFi.h>
@@ -26,9 +30,17 @@ void ui_keep_awake(bool on);
 
 // ---- config ----------------------------------------------------------------
 static const char    *RQ_FILE       = "/HttpRequests/requests.txt";
+static const char    *RQ_TMP        = "/HttpRequests/requests.new";
 static const int      RQ_MAX        = 16;
+static const size_t   RQ_MAX_FILE   = 8192;   // biggest list we accept
 static const uint32_t RQ_BT_WAIT_MS = 4000;   // time for BLE to shut down
 static const uint32_t RQ_JOIN_MS    = 15000;  // WiFi association timeout
+static const int      RQ_UPDATE_ROW = -1;     // row id of "Update list"
+
+// Our own error codes (HTTPClient uses -1..-11)
+static const int E_BAD_URL  = -1000;
+static const int E_BAD_LIST = -1001;
+static const int E_SD_WRITE = -1002;
 
 static const lv_color_t C_OK   = lv_color_hex(0x33CC66);
 static const lv_color_t C_WARN = lv_color_hex(0xFFCC00);
@@ -44,19 +56,24 @@ struct HttpReq {
 
 static HttpReq s_req[RQ_MAX];
 static int     s_req_n = 0;
-static char    s_ssid[33] = "";
-static char    s_pw[64]   = "";
+static HttpReq s_update;                 // the "Update list" pseudo-request
+static char    s_ssid[33]      = "";
+static char    s_pw[64]        = "";
+static char    s_list_url[160] = "";
 
 enum RqState { RQ_IDLE, RQ_WAIT_BT, RQ_JOINING };
-static RqState  s_state     = RQ_IDLE;
-static int      s_active    = -1;
-static uint32_t s_t0        = 0;
-static bool     s_was_daily = false;
+static RqState        s_state     = RQ_IDLE;
+static const HttpReq *s_cur       = nullptr;   // request being sent
+static bool           s_is_update = false;
+static uint32_t       s_t0        = 0;
+static bool           s_was_daily = false;
 
 static lv_obj_t   *s_screen = nullptr;
 static lv_obj_t   *s_status = nullptr;
 static lv_obj_t   *s_list   = nullptr;
 static lv_timer_t *s_timer  = nullptr;
+
+static void build_list();
 
 // ---- small helpers -----------------------------------------------------------
 static void trim(char *s)
@@ -87,12 +104,18 @@ static void load_file()
 {
     s_req_n = 0;
     s_ssid[0] = '\0';
-    if (!instance.isCardReady()) return;
+    s_list_url[0] = '\0';
+    if (!instance.isCardReady() || usb_sd_is_running()) return;
     File f = SD.open(RQ_FILE, FILE_READ);
     if (!f) return;
 
+    bool first = true;
     while (f.available() && s_req_n < RQ_MAX) {
         String line = f.readStringUntil('\n');
+        if (first) {                        // Notepad may add a UTF-8 BOM
+            first = false;
+            if (line.startsWith("\xEF\xBB\xBF")) line.remove(0, 3);
+        }
         line.trim();
         if (line.length() == 0 || line[0] == '#') continue;
 
@@ -100,13 +123,21 @@ static void load_file()
         strncpy(buf, line.c_str(), sizeof buf - 1);
         buf[sizeof buf - 1] = '\0';
 
-        // "wifi = SSID"
-        if (strncasecmp(buf, "wifi", 4) == 0 && strchr(buf, '=') && !strchr(buf, '|')) {
-            copy_field(s_ssid, sizeof s_ssid, strchr(buf, '=') + 1);
+        // Settings: "key = value" (no '|')
+        if (!strchr(buf, '|')) {
+            char *eq = strchr(buf, '=');
+            if (eq) {
+                *eq = '\0';
+                trim(buf);
+                if (strcasecmp(buf, "wifi") == 0)
+                    copy_field(s_ssid, sizeof s_ssid, eq + 1);
+                else if (strcasecmp(buf, "list") == 0)
+                    copy_field(s_list_url, sizeof s_list_url, eq + 1);
+            }
             continue;
         }
 
-        // "Name | METHOD | URL | optional body"
+        // Request: "Name | METHOD | URL | optional body"
         char *f_name   = strtok(buf, "|");
         char *f_method = strtok(nullptr, "|");
         char *f_url    = strtok(nullptr, "|");
@@ -124,8 +155,28 @@ static void load_file()
     f.close();
 }
 
+// Save a downloaded list: temp file first, then replace, so a failed
+// download never leaves us without a list.
+static int save_list_body(HTTPClient &http)
+{
+    String body = http.getString();
+    if (body.length() == 0 || body.length() > RQ_MAX_FILE || body.indexOf('|') < 0)
+        return E_BAD_LIST;
+
+    SD.remove(RQ_TMP);
+    File f = SD.open(RQ_TMP, FILE_WRITE);
+    if (!f) return E_SD_WRITE;
+    size_t written = f.print(body);
+    f.close();
+    if (written != body.length()) { SD.remove(RQ_TMP); return E_SD_WRITE; }
+
+    SD.remove(RQ_FILE);
+    if (!SD.rename(RQ_TMP, RQ_FILE)) return E_SD_WRITE;
+    return 200;
+}
+
 // ---- HTTP (blocking, bounded by timeouts) ------------------------------------
-static int do_http(const HttpReq &r)
+static int do_http(const HttpReq &r, bool save_as_list)
 {
     HTTPClient http;
     http.setConnectTimeout(5000);
@@ -141,9 +192,10 @@ static int do_http(const HttpReq &r)
     } else {
         ok = http.begin(plain, r.url);
     }
-    if (!ok) { delete tls; return -1000; }   // our own code: bad URL
+    if (!ok) { delete tls; return E_BAD_URL; }
 
     int code = http.sendRequest(r.method, (uint8_t *)r.body, strlen(r.body));
+    if (save_as_list && code == 200) code = save_list_body(http);
     http.end();
     delete tls;
     return code;
@@ -166,21 +218,42 @@ static void finish(const char *result, lv_color_t col)
     }
     set_status(txt, col);
 
-    s_state  = RQ_IDLE;
-    s_active = -1;
+    s_state     = RQ_IDLE;
+    s_cur       = nullptr;
+    s_is_update = false;
     ui_keep_awake(false);
 }
 
 static void start(int i)
 {
-    if (s_state != RQ_IDLE || i < 0 || i >= s_req_n) return;
+    if (s_state != RQ_IDLE) return;
+
+    if (i == RQ_UPDATE_ROW) {
+        if (!s_list_url[0]) return;
+        copy_field(s_update.name,   sizeof s_update.name,   "Update list");
+        copy_field(s_update.method, sizeof s_update.method, "GET");
+        copy_field(s_update.url,    sizeof s_update.url,    s_list_url);
+        s_update.body[0] = '\0';
+        s_cur = &s_update;
+        s_is_update = true;
+    } else {
+        if (i < 0 || i >= s_req_n) return;
+        s_cur = &s_req[i];
+        s_is_update = false;
+    }
+
+    if (usb_sd_is_running()) {
+        set_status("Unplug the USB cable first\n(SD card is shared with PC)", C_ERR);
+        s_cur = nullptr;
+        return;
+    }
     if (!s_ssid[0]) {
         set_status("No 'wifi = ...' line\nin requests.txt", C_ERR);
+        s_cur = nullptr;
         return;
     }
     if (!wifi_pass_lookup(s_ssid, s_pw, sizeof s_pw)) s_pw[0] = '\0';  // open network
 
-    s_active = i;
     ui_keep_awake(true);   // no dimming while we work
 
     // WiFi and BLE cannot run together: pause phone notifications first.
@@ -188,7 +261,7 @@ static void start(int i)
     if (s_was_daily) device_mode_set(DeviceMode::FieldTool);
 
     char txt[96];
-    snprintf(txt, sizeof txt, "%s\nswitching radio...", s_req[i].name);
+    snprintf(txt, sizeof txt, "%s\nswitching radio...", s_cur->name);
     set_status(txt, C_WARN);
     s_state = RQ_WAIT_BT;
     s_t0    = millis();
@@ -196,8 +269,8 @@ static void start(int i)
 
 static void on_tick(lv_timer_t *)
 {
-    if (s_state == RQ_IDLE) return;
-    const HttpReq &r = s_req[s_active];
+    if (s_state == RQ_IDLE || !s_cur) return;
+    const HttpReq &r = *s_cur;
     char txt[128];
 
     if (s_state == RQ_WAIT_BT) {
@@ -224,21 +297,32 @@ static void on_tick(lv_timer_t *)
 
     if (s_state == RQ_JOINING) {
         if (WiFi.status() == WL_CONNECTED) {
-            snprintf(txt, sizeof txt, "%s\nsending...", r.name);
+            snprintf(txt, sizeof txt, "%s\n%s", r.name,
+                     s_is_update ? "downloading..." : "sending...");
             set_status(txt, C_WARN);
-            lv_refr_now(NULL);   // show "sending" before the blocking call
+            lv_refr_now(NULL);   // show the status before the blocking call
 
-            int code = do_http(r);
-            if (code >= 200 && code < 300)
+            int  code = do_http(r, s_is_update);
+            bool ok   = code >= 200 && code < 300;
+
+            if (s_is_update && ok) {
+                load_file();     // s_cur points to s_update, not into s_req: safe
+                build_list();
+                snprintf(txt, sizeof txt, "List updated\n%d requests", s_req_n);
+            } else if (ok)
                 snprintf(txt, sizeof txt, "%s\nOK %d", r.name, code);
             else if (code > 0)
                 snprintf(txt, sizeof txt, "%s\nHTTP %d", r.name, code);
-            else if (code == -1000)
+            else if (code == E_BAD_URL)
                 snprintf(txt, sizeof txt, "%s\nbad URL", r.name);
+            else if (code == E_BAD_LIST)
+                snprintf(txt, sizeof txt, "%s\nnot a valid list,\nold list kept", r.name);
+            else if (code == E_SD_WRITE)
+                snprintf(txt, sizeof txt, "%s\nSD write failed", r.name);
             else
                 snprintf(txt, sizeof txt, "%s\n%s", r.name,
                          HTTPClient::errorToString(code).c_str());
-            finish(txt, (code >= 200 && code < 300) ? C_OK : C_ERR);
+            finish(txt, ok ? C_OK : C_ERR);
         } else if (millis() - s_t0 > RQ_JOIN_MS) {
             snprintf(txt, sizeof txt, "%s\nWiFi: can't join %s", r.name, s_ssid);
             finish(txt, C_ERR);
@@ -255,10 +339,38 @@ static void on_gesture(lv_event_t *e)
     if (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT) clock_screen_show();
 }
 
+static void make_row(const char *name, const char *tag, lv_color_t tag_col, int id)
+{
+    lv_obj_t *row = lv_obj_create(s_list);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_width(row, LV_PCT(100));
+    lv_obj_set_height(row, 60);
+    lv_obj_set_style_bg_color(row, ARGUS_TILE, LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_set_style_bg_color(row, ARGUS_RAISED, LV_PART_MAIN | LV_STATE_PRESSED);
+    lv_obj_set_style_radius(row, ARGUS_R_ROW, LV_PART_MAIN);
+    lv_obj_set_style_pad_hor(row, 20, LV_PART_MAIN);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(row, on_row, LV_EVENT_CLICKED, (void *)(intptr_t)id);
+
+    lv_obj_t *t = lv_label_create(row);
+    lv_obj_set_style_text_font(t, theme_text_font(20), LV_PART_MAIN);
+    lv_obj_set_style_text_color(t, lv_color_white(), LV_PART_MAIN);
+    lv_label_set_text(t, name);
+    lv_obj_align(t, LV_ALIGN_LEFT_MID, 0, 0);
+
+    lv_obj_t *m = lv_label_create(row);
+    lv_obj_set_style_text_font(m, theme_text_font(16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(m, tag_col, LV_PART_MAIN);
+    lv_label_set_text(m, tag);
+    lv_obj_align(m, LV_ALIGN_RIGHT_MID, 0, 0);
+}
+
 static void build_list()
 {
     lv_obj_clean(s_list);
-    if (s_req_n == 0) {
+    if (s_req_n == 0 && !s_list_url[0]) {
         lv_obj_t *l = lv_label_create(s_list);
         lv_obj_set_width(l, LV_PCT(100));
         lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
@@ -268,32 +380,8 @@ static void build_list()
         lv_label_set_text(l, "No requests.\n\nPut a file on the SD card:\n/HttpRequests/requests.txt");
         return;
     }
-    for (int i = 0; i < s_req_n; i++) {
-        lv_obj_t *row = lv_obj_create(s_list);
-        lv_obj_remove_style_all(row);
-        lv_obj_set_width(row, LV_PCT(100));
-        lv_obj_set_height(row, 60);
-        lv_obj_set_style_bg_color(row, ARGUS_TILE, LV_PART_MAIN);
-        lv_obj_set_style_bg_opa(row, LV_OPA_COVER, LV_PART_MAIN);
-        lv_obj_set_style_bg_color(row, ARGUS_RAISED, LV_PART_MAIN | LV_STATE_PRESSED);
-        lv_obj_set_style_radius(row, ARGUS_R_ROW, LV_PART_MAIN);
-        lv_obj_set_style_pad_hor(row, 20, LV_PART_MAIN);
-        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(row, on_row, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-        lv_obj_t *t = lv_label_create(row);
-        lv_obj_set_style_text_font(t, theme_text_font(20), LV_PART_MAIN);
-        lv_obj_set_style_text_color(t, lv_color_white(), LV_PART_MAIN);
-        lv_label_set_text(t, s_req[i].name);
-        lv_obj_align(t, LV_ALIGN_LEFT_MID, 0, 0);
-
-        lv_obj_t *m = lv_label_create(row);
-        lv_obj_set_style_text_font(m, theme_text_font(16), LV_PART_MAIN);
-        lv_obj_set_style_text_color(m, C_DIM, LV_PART_MAIN);
-        lv_label_set_text(m, s_req[i].method);
-        lv_obj_align(m, LV_ALIGN_RIGHT_MID, 0, 0);
-    }
+    if (s_list_url[0]) make_row("Update list", "SYNC", C_WARN, RQ_UPDATE_ROW);
+    for (int i = 0; i < s_req_n; i++) make_row(s_req[i].name, s_req[i].method, C_DIM, i);
 }
 
 void http_requests_create()
@@ -344,7 +432,9 @@ void http_requests_show()
             char txt[64];
             snprintf(txt, sizeof txt, "WiFi: %s", s_ssid);
             set_status(txt, C_DIM);
-                } else if (!instance.isCardReady()) {
+        } else if (usb_sd_is_running()) {
+            set_status("Unplug the USB cable\n(SD card is shared with PC)", C_ERR);
+        } else if (!instance.isCardReady()) {
             set_status("SD card not ready", C_ERR);
         } else if (!SD.exists(RQ_FILE)) {
             set_status("File not found:\n/HttpRequests/requests.txt", C_ERR);
