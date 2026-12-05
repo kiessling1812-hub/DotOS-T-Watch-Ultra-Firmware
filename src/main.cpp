@@ -1226,6 +1226,7 @@ static const DotTileDef kDotTileDefs[] = {
     { DOT_TILE_BPM,       "BPM",   "BPM (high/low)" },
     { DOT_TILE_MESH,      "LoRa",  "Meshtastic chat"},
     { DOT_TILE_FIND,      "FIND",  "Find (ring phone)"},
+    { DOT_TILE_LIGHT,     "LIGHT", "Flashlight"       },
 };
 static constexpr int DOT_TILE_DEF_N = sizeof(kDotTileDefs) / sizeof(kDotTileDefs[0]);
 
@@ -1248,6 +1249,7 @@ static void on_dot_tile_short(lv_event_t *e)
                    ok ? "Ringing your phone..." : "Phone not connected");
         return;
     }
+    if (k == DOT_TILE_LIGHT) { flashlight_screen_show(); return; }
     open_tile_picker(s);
 }
 
@@ -1346,6 +1348,15 @@ static void dot_tile_render(int s)
         lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
         lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
         lv_label_set_text(val, LV_SYMBOL_BELL);
+        return;
+    }
+
+    if (k == DOT_TILE_LIGHT) {
+        lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
+        lv_label_set_text(tag, "LIGHT");
+        lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
+        lv_label_set_text(val, LV_SYMBOL_EYE_OPEN);
         return;
     }
 
