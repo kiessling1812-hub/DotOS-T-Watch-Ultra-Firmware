@@ -21,7 +21,8 @@ enum DotTileKind : uint8_t {
     DOT_TILE_BPM       = 4,   // heart rate, highest/lowest over a recent window
     DOT_TILE_MESH      = 5,   // button: open the Meshtastic (LoRa) chat
     DOT_TILE_FIND      = 6,   // button: ring the phone (Find) with one tap
-    DOT_TILE_LIGHT= 7,  // button: turn the screen into a flashlight
+    DOT_TILE_LIGHT     = 7,  // button: turn the screen into a flashlight
+    DOT_TILE_HUE       = 8,   // button: open the Hue screen (via Home HQ)
     DOT_TILE__COUNT           // keep last
 };
 

@@ -110,6 +110,7 @@
 #include "nfc_icon.h"
 #include "detect_pipeline.h"
 #include "ble_detect_pipeline.h"
+#include "hue_screen.h"
 // WiFi threat-detection pipeline (evil-twin + beacon-flood -> HADES-red + log).
 // ON, using PIGGYBACK activation (detect_pipeline.cpp): the pipeline attaches its
 // beacon consumer ONLY while another WiFi scan (Evil Twin / Flock / Pwn /
@@ -1227,6 +1228,7 @@ static const DotTileDef kDotTileDefs[] = {
     { DOT_TILE_MESH,      "LoRa",  "Meshtastic chat"},
     { DOT_TILE_FIND,      "FIND",  "Find (ring phone)"},
     { DOT_TILE_LIGHT,     "LIGHT", "Flashlight"       },
+    { DOT_TILE_HUE,       "HUE",   "Hue (HQ)" },
 };
 static constexpr int DOT_TILE_DEF_N = sizeof(kDotTileDefs) / sizeof(kDotTileDefs[0]);
 
@@ -1251,6 +1253,7 @@ static void on_dot_tile_short(lv_event_t *e)
     }
     if (k == DOT_TILE_LIGHT) { flashlight_screen_show(); return; }
     open_tile_picker(s);
+    if (k == DOT_TILE_HUE)   { hue_screen_show(); return; }
 }
 
 static void on_dot_tile_long(lv_event_t *e)
@@ -1357,6 +1360,15 @@ static void dot_tile_render(int s)
         lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
         lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
         lv_label_set_text(val, LV_SYMBOL_EYE_OPEN);
+        return;
+    }
+
+        if (k == DOT_TILE_HUE) {
+        lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
+        lv_label_set_text(tag, "HUE");
+        lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
+        lv_label_set_text(val, LV_SYMBOL_POWER);
         return;
     }
 
