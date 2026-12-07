@@ -4572,7 +4572,8 @@ static void do_boot_back_action()
     } else if (nfc_write_screen_is_active()) {
         nfc_screen_show();
     } else if (nfc_screen_is_active()) {
-        wifi_radio_screen_show();
+        if (nfc_screen_opened_from_clock()) clock_screen_show();
+        else                                wifi_radio_screen_show();
     } else if (wifi_radio_screen_is_active()) {
         bluetooth_screen_show();      // BT before WiFi (see forward chain)
     } else if (bluetooth_screen_is_active()) {
@@ -4624,7 +4625,7 @@ static void do_boot_back_action()
         if (argus_mode_current() != ArgusMode::Daily) tools_screen_show();
         else clock_screen_show();     // Daily gates Tools; fall back to the clock
     } else if (lv_screen_active() == clock_screen) {
-        settings_screen_show();       // from the clock, BOOT opens Settings
+        nfc_screen_quick_scan();      // from the clock, BOOT = quick NFC scan
     } else {
         clock_screen_show();
     }

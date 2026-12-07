@@ -6,6 +6,8 @@
 #include <LilyGoLib.h>
 #include <SD.h>
 #include "usb_sd.h"
+// Defined in main.cpp
+void clock_screen_show();
 
 static lv_obj_t *nfc_screen;
 static lv_obj_t *toggle_sw;
@@ -37,6 +39,7 @@ enum NfcReadState { NFC_IDLE, NFC_DISCOVERING };
 static NfcReadState s_read_state  = NFC_IDLE;
 static bool         s_card_ready  = false;
 static uint8_t      s_raw_buf[512];
+static bool         s_from_clock  = false;  // opened by BOOT from the clock
 
 // Called by the RFAL state machine (from within rfalNfcWorker)
 static void on_rfal_notify(rfalNfcState st)
@@ -331,7 +334,8 @@ void nfc_screen_create()
 }
 
 void nfc_screen_show()
-{
+{   
+    s_from_clock = false;          // ← добавить: normal entry from Apps/radio chain
     bool hw_on = instance.pmu.isEnableDLDO1();
     nfc_powered = hw_on;
     if (hw_on)
@@ -365,8 +369,66 @@ void nfc_screen_restore_power()
         lv_obj_add_state(toggle_sw, LV_STATE_CHECKED);
 }
 
+
+// ---- Quick scan: BOOT on the clock -> power NFC, scan, ALWAYS power off -----
+static bool     s_quick          = false;   // quick scan session in progress
+static uint32_t s_quick_start_ms = 0;
+static const uint32_t QUICK_TIMEOUT_MS = 10000;
+
+// Double buzz: "tag read". Same pattern as the BOOT knock confirmation.
+static void quick_buzz()
+{
+    instance.vibrator();
+    delay(150);
+    instance.vibrator();
+}
+
+// End of every quick scan: stop discovery and cut NFC power, whatever the
+// state was before BOOT was pressed.
+static void quick_power_off()
+{
+    if (s_read_state == NFC_DISCOVERING) NFCReader.rfalNfcDeactivate(false);
+    s_read_state = NFC_IDLE;
+    instance.powerControl(POWER_NFC, false);
+    nfc_powered = false;
+    lv_obj_clear_state(toggle_sw, LV_STATE_CHECKED);
+    update_ui();
+    s_quick = false;
+    Serial.println("[nfc-quick] NFC off");
+}
+
+void nfc_screen_quick_scan()
+{
+    nfc_screen_show();                 // syncs nfc_powered with hardware, loads screen
+    s_from_clock = true;
+    if (!nfc_powered) {
+        instance.powerControl(POWER_NFC, true);
+        instance.initNFC();
+        nfc_powered = true;
+        lv_obj_add_state(toggle_sw, LV_STATE_CHECKED);
+    }
+    s_quick          = true;
+    s_quick_start_ms = millis();
+    s_card_ready     = false;
+    s_read_state     = NFC_DISCOVERING;
+    update_ui();
+    lv_label_set_text(data_label, "Scanning...\nHold tag to screen");
+    start_discovery();
+    Serial.println("[nfc-quick] start");
+}
+
+
+bool nfc_screen_opened_from_clock() { return s_from_clock; }
+
 void nfc_screen_worker()
 {
+    // Quick scan left by BOOT/swipe before a tag was read: power down
+    if (s_quick && !nfc_screen_is_active()) {
+        Serial.println("[nfc-quick] left screen");
+        quick_power_off();
+        return;
+    }
+
     if (s_read_state == NFC_IDLE) return;
 
     // Pause while the user is on another screen, but keep the read state
@@ -382,5 +444,15 @@ void nfc_screen_worker()
         NFCReader.rfalNfcaPollerSleep();
         s_read_state = NFC_IDLE;
         set_read_btn_scanning(false);
+        if (s_quick) {
+            Serial.println("[nfc-quick] tag read");
+            quick_buzz();
+            quick_power_off();
+        }
+    } else if (s_quick && millis() - s_quick_start_ms > QUICK_TIMEOUT_MS) {
+        Serial.println("[nfc-quick] timeout");
+        quick_power_off();
+        lv_label_set_text(data_label, "");
+        clock_screen_show();          // don't leave the NFC screen hanging
     }
 }
