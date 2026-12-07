@@ -68,7 +68,9 @@ static int     s_req_n = 0;
 static HttpReq s_update;                 // the "Update list" pseudo-request
 static char    s_ssid[33]      = "";
 static char    s_pw[64]        = "";
-static char    s_list_url[160] = "";
+static char s_hq[100] = "";            // hq = http://IP:8080 (без '/' в конце)
+static char s_token[64] = "";          // token = ...
+static char s_requests_file[48] = "";  // requests_file = requests.txt
 static bool    s_has_hq = false;   // config.txt has "hq = ..." -> show the Hue row
 
 enum RqState { RQ_IDLE, RQ_WAIT_BT, RQ_JOINING };
@@ -118,6 +120,16 @@ static void copy_field(char *dst, size_t n, const char *src)
     strncpy(dst, src ? src : "", n - 1);
     dst[n - 1] = '\0';
     trim(dst);
+}
+
+// Собирает http://IP:8080/requests.txt?token=XXX.
+// false — если нет hq/token или адрес не влез в буфер.
+static bool build_list_url(char *dst, size_t n) {
+    if (!s_hq[0] || !s_token[0]) return false;
+    const char *file = s_requests_file[0] ? s_requests_file : "requests.txt";
+    while (*file == '/') file++;
+    int len = snprintf(dst, n, "%s/%s?token=%s", s_hq, file, s_token);
+    return len > 0 && (size_t)len < n;
 }
 
 static void set_status(const char *txt, lv_color_t col)
@@ -249,7 +261,9 @@ static void on_fx_click(lv_event_t *)
 static void load_config()
 {
     s_ssid[0] = '\0';
-    s_list_url[0] = '\0';
+    s_hq[0] = '\0';
+    s_token[0] = '\0';
+    s_requests_file[0] = '\0';
     s_has_hq = false;
     File f = SD.open(RQ_CFG, FILE_READ);
     if (!f) return;
@@ -269,11 +283,17 @@ static void load_config()
         String val = line.substring(eq + 1);
         if (key.equalsIgnoreCase("wifi"))
             copy_field(s_ssid, sizeof s_ssid, val.c_str());
-        else if (key.equalsIgnoreCase("list"))
-            copy_field(s_list_url, sizeof s_list_url, val.c_str());
-        else if (key.equalsIgnoreCase("hq"))
-            s_has_hq = val.length() > 0;
-    }
+        else if (key.equalsIgnoreCase("hq")) {
+        copy_field(s_hq, sizeof s_hq, val.c_str());
+        size_t n = strlen(s_hq);
+        while (n && s_hq[n - 1] == '/') s_hq[--n] = '\0';
+        s_has_hq = n > 0;
+        }
+        else if (key.equalsIgnoreCase("token"))
+        copy_field(s_token, sizeof s_token, val.c_str());
+        else if (key.equalsIgnoreCase("requests_file"))
+        copy_field(s_requests_file, sizeof s_requests_file, val.c_str());
+        }
     f.close();
 }
 
@@ -282,7 +302,14 @@ static void load_file()
 {
     s_req_n = 0;
     s_ssid[0] = '\0';
-    s_list_url[0] = '\0';
+    s_req_n = 0;
+    s_ssid[0] = '\0';
+    s_hq[0] = '\0';
+    s_token[0] = '\0';
+    s_requests_file[0] = '\0';
+    s_has_hq = false;
+    if (!instance.isCardReady() || usb_sd_is_running()) return;
+    load_config();
     if (!instance.isCardReady() || usb_sd_is_running()) return;
     load_config();
 
@@ -403,10 +430,10 @@ static void start(int i)
     fx_close();
 
     if (i == RQ_UPDATE_ROW) {
-        if (!s_list_url[0]) return;
+        // собирает {hq}/{requests_file}?token={token} прямо в s_update.url
+        if (!build_list_url(s_update.url, sizeof s_update.url)) return;
         copy_field(s_update.name,   sizeof s_update.name,   "Update list");
         copy_field(s_update.method, sizeof s_update.method, "GET");
-        copy_field(s_update.url,    sizeof s_update.url,    s_list_url);
         s_update.body[0] = '\0';
         s_cur = &s_update;
         s_is_update = true;
@@ -550,7 +577,11 @@ static void make_row(const char *name, const char *tag, lv_color_t tag_col, int 
 static void build_list()
 {
     lv_obj_clean(s_list);
-    if  (s_req_n == 0 && !s_list_url[0] && !s_has_hq)  {
+
+    char list_url[160];
+    bool can_update = build_list_url(list_url, sizeof list_url);
+
+    if  (s_req_n == 0 && !can_update && !s_has_hq)  {
         lv_obj_t *l = lv_label_create(s_list);
         lv_obj_set_width(l, LV_PCT(100));
         lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
@@ -561,7 +592,7 @@ static void build_list()
         return;
     }
     if (s_has_hq) make_row("Hue", "HQ", C_OK, RQ_HUE_ROW);
-    if (s_list_url[0]) make_row("Update list", "SYNC", C_SYNC, RQ_UPDATE_ROW);
+    if (can_update) make_row("Update list", "SYNC", C_SYNC, RQ_UPDATE_ROW);
     for (int i = 0; i < s_req_n; i++) make_row(s_req[i].name, s_req[i].method, C_DIM, i);
 }
 
