@@ -78,6 +78,16 @@ bool ble_scan_active();
 // that want to surface "N scanners running" instead of just on/off.
 int  ble_scan_consumer_count();
 
+// True while the receiver is actually scanning for a real consumer (detector,
+// BT toggle, analyzer...). The boot keep-alive alone does not count: it holds
+// the controller up for coexistence but leaves the radio idle.
+bool ble_scan_is_scanning();
+
+// Consumers that actually need the scan (everything except the boot keep-alive).
+// Piggyback consumers must count these, not ble_scan_consumer_count(), or the
+// permanent keep-alive makes them attach and restart the scan on their own.
+int  ble_scan_real_consumer_count();
+
 // Switch the scan duty cycle. low = true stretches the interval between listen
 // windows (~15% on-air instead of ~60%) to save receiver current while the
 // watch screen is off; low = false restores the responsive foreground duty.

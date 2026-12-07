@@ -1005,7 +1005,7 @@ static void update_dot_status()
 
     bool lora = lora_screen_is_powered() || pager_is_running() || tpms_is_running()
              || aprs_is_running() || lora_analyze_is_running();
-    bool bt   = btStarted();
+    bool bt   = ble_scan_is_scanning() || device_mode_is_daily_wear();
     wifi_mode_t wm = WIFI_MODE_NULL; esp_wifi_get_mode(&wm);
     bool wifi = (wm != WIFI_MODE_NULL);
     bool sd   = instance.isCardReady();
@@ -1252,8 +1252,8 @@ static void on_dot_tile_short(lv_event_t *e)
         return;
     }
     if (k == DOT_TILE_LIGHT) { flashlight_screen_show(); return; }
-    open_tile_picker(s);
     if (k == DOT_TILE_HUE)   { hue_screen_show(); return; }
+    open_tile_picker(s);
 }
 
 static void on_dot_tile_long(lv_event_t *e)
@@ -1971,7 +1971,10 @@ static void realign_status_icons()
 
 static void update_bt_indicator()
 {
-    bool on = btStarted();
+    // Lit only when Bluetooth is doing something: a real scan (detectors, BT
+    // toggle) or phone notifications. The boot keep-alive holds the controller
+    // up all the time, so btStarted() was always true and the icon never went off.
+    bool on = ble_scan_is_scanning() || device_mode_is_daily_wear();
     lv_color_t color = on
         ? status_accent_active()  // steel-blue — BT active (HADES red on a tail)
         : lv_color_make(0x33, 0x33, 0x33); // gray  — BT off

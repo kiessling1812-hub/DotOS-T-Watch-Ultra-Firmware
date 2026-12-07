@@ -249,7 +249,9 @@ void ble_detect_pipeline_tick(uint32_t now_sec)
     // we are never the FIRST consumer and never trigger bring_up_controller() /
     // esp_bt_controller_enable() (which hangs/boot-loops with WiFi holding SRAM).
     // Detach as soon as no other consumer remains, so we never hold BLE up alone.
-    int others = ble_scan_consumer_count() - (s_registered ? 1 : 0);
+    // Count only REAL scanners: the boot keep-alive is always registered and must
+    // not count as "someone else is scanning", or we would restart the scan alone.
+    int others = ble_scan_real_consumer_count() - (s_registered ? 1 : 0);
     if (others > 0 && !s_registered) {
         s_registered = ble_scan_add(ble_detect_cb);
         BLD_LOG("[bledetect] piggyback ATTACHED (others=%d) ok=%d\n",

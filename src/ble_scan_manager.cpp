@@ -9,6 +9,21 @@ static ble_scan_cb_t s_consumers[BLE_SCAN_MAX_CONSUMERS] = {};
 static int           s_consumer_count = 0;
 static ble_scan_err_t s_last_error    = BLE_SCAN_OK;
 
+// The boot keep-alive consumer only exists to hold the controller up (radio
+// coexistence). It must NOT keep the receiver scanning: a passive scan at ~60%
+// duty for the watch's whole life was the main all-day battery drain. The scan
+// runs only while at least one REAL consumer (detector, BT toggle, analyzer...)
+// is registered.
+static void keepalive_cb(esp_ble_gap_cb_param_t *);
+static int real_consumer_count()
+{
+    int n = 0;
+    for (int i = 0; i < s_consumer_count; i++)
+        if (s_consumers[i] && s_consumers[i] != keepalive_cb) n++;
+    return n;
+}
+static bool scan_wanted() { return real_consumer_count() > 0; }
+
 // True while the WiFi radio is powered in any mode. On this board (ESP32-S3,
 // T-Watch Ultra) the WiFi and BLE controllers together exceed the free
 // CONTIGUOUS internal SRAM, and — worse — esp_bt_controller_enable() HANGS
@@ -57,7 +72,7 @@ void ble_gap_route(esp_gap_ble_cb_event_t event, esp_ble_gap_cb_param_t *param)
     // Re-arm the scan after the controller acknowledges our params. If every
     // consumer left during the brief async window, do nothing.
     if (event == ESP_GAP_BLE_SCAN_PARAM_SET_COMPLETE_EVT) {
-        if (s_consumer_count > 0)
+        if (scan_wanted())
             esp_ble_gap_start_scanning(0);
         return;
     }
@@ -102,8 +117,9 @@ static bool bring_up_controller()
     esp_ble_gap_register_callback(gap_cb);
 
     // Bring the scan up at whatever duty is currently selected (low if the
-    // screen is already off at first detector start).
-    apply_scan_params();
+    // screen is already off at first detector start) - but only for a real
+    // consumer; the keep-alive alone leaves the receiver idle.
+    if (scan_wanted()) apply_scan_params();
     return true;
 }
 
@@ -149,7 +165,13 @@ bool ble_scan_add(ble_scan_cb_t cb)
         return false;
     }
 
+    bool was_scanning = scan_wanted();
     s_consumers[s_consumer_count++] = cb;
+
+    if (!first && !was_scanning && scan_wanted() &&
+        esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
+        apply_scan_params();   // controller already up (keep-alive): start the scan
+    }
 
     if (first) {
         if (!bring_up_controller()) {
@@ -176,6 +198,9 @@ void ble_scan_remove(ble_scan_cb_t cb)
             s_consumers[--s_consumer_count] = nullptr;
             if (s_consumer_count == 0 && !s_stack_pinned)
                 tear_down_controller();
+            else if (!scan_wanted() &&
+                     esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED)
+                esp_ble_gap_stop_scanning();   // only the keep-alive is left
             return;
         }
     }
@@ -184,6 +209,16 @@ void ble_scan_remove(ble_scan_cb_t cb)
 bool ble_scan_active()
 {
     return s_consumer_count > 0;
+}
+
+bool ble_scan_is_scanning()
+{
+    return scan_wanted();
+}
+
+int ble_scan_real_consumer_count()
+{
+    return real_consumer_count();
 }
 
 int ble_scan_consumer_count()
@@ -198,7 +233,7 @@ void ble_scan_set_low_duty(bool low)
     // Only reprogram a live scan. If no consumer is running the new duty is
     // stored and picked up by the next bring_up_controller(). Never touch the
     // controller while WiFi holds the radio (coexistence guard).
-    if (s_consumer_count > 0 && !wifi_is_active() &&
+    if (scan_wanted() && !wifi_is_active() &&
         esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
         esp_ble_gap_stop_scanning();
         apply_scan_params();   // re-arms with the new interval/window

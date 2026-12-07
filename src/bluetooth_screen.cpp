@@ -52,7 +52,7 @@ static const char *bt_status_name()
     switch (esp_bt_controller_get_status()) {
     case ESP_BT_CONTROLLER_STATUS_IDLE:    return "Idle";
     case ESP_BT_CONTROLLER_STATUS_INITED:  return "Inited";
-    case ESP_BT_CONTROLLER_STATUS_ENABLED: return ble_scan_active() ? "Scanning" : "Enabled";
+    case ESP_BT_CONTROLLER_STATUS_ENABLED: return ble_scan_is_scanning() ? "Scanning" : "Enabled";
     default:                               return "?";
     }
 }
@@ -162,7 +162,7 @@ static void on_bt_update(lv_timer_t *)
 
     // The ble_scan_manager hard-codes passive scanning today; reflect
     // that here rather than reading a runtime value that doesn't exist.
-    lv_label_set_text(val_scan_type, ble_scan_active() ? "Passive" : "--");
+    lv_label_set_text(val_scan_type, ble_scan_is_scanning() ? "Passive" : "--");
 
     // The watch never accepts incoming connections (no GATT server
     // surface exposed); hard-coded zero is honest and lets the user know
