@@ -24,6 +24,7 @@
 #include <strings.h>
 #include <ctype.h>
 #include "hue_screen.h"
+#include "sfx.h"
 
 // Defined in main.cpp
 void clock_screen_show();
@@ -438,6 +439,7 @@ static void finish(const char *result, bool ok)
 
     set_status(txt, ok ? C_OK : C_ERR);   // stays above the list after the overlay
     fx_verdict(ok, result);
+    sfx_play(ok ? Sfx::Granted : Sfx::Denied);
 }
 
 static void start(int i)
