@@ -6,6 +6,8 @@
 #include <LilyGoLib.h>
 #include <SD.h>
 #include "usb_sd.h"
+#include "hq_config.h"
+#include "http_requests.h"
 // Defined in main.cpp
 void clock_screen_show();
 
@@ -39,6 +41,7 @@ enum NfcReadState { NFC_IDLE, NFC_DISCOVERING };
 static NfcReadState s_read_state  = NFC_IDLE;
 static bool         s_card_ready  = false;
 static uint8_t      s_raw_buf[512];
+static char         s_last_uid[24] = "";    // "0431EF01974A10" for HQ
 static bool         s_from_clock  = false;  // opened by BOOT from the clock
 
 // Called by the RFAL state machine (from within rfalNfcWorker)
@@ -58,7 +61,8 @@ static void start_discovery()
     p.notifyCb        = on_rfal_notify;
     p.totalDuration   = 1000U;
     p.wakeupEnabled   = false;
-    NFCReader.rfalNfcDiscover(&p);
+    ReturnCode r = NFCReader.rfalNfcDiscover(&p);
+    Serial.printf("[nfc] discover -> %d\n", (int)r);
 }
 
 // Appends NDEF record content to buf[n..bufsize]. Updates n.
@@ -154,6 +158,10 @@ static void nfc_process_card()
     for (int i = 0; i < dev->nfcidLen; i++)
         n += snprintf(buf + n, sizeof(buf) - n, " %02X", dev->nfcid[i]);
     n += snprintf(buf + n, sizeof(buf) - n, "\n");
+    // Compact UID for HQ, no spaces
+    int u = 0;
+    for (int i = 0; i < dev->nfcidLen && u < (int)sizeof(s_last_uid) - 2; i++)
+        u += snprintf(s_last_uid + u, sizeof(s_last_uid) - u, "%02X", dev->nfcid[i]);
 
     // NDEF records
     NdefClass ndef(&NFCReader);
@@ -397,16 +405,33 @@ static void quick_power_off()
     Serial.println("[nfc-quick] NFC off");
 }
 
+// Hand the UID to the HTTP Requests runner: same WiFi + animation + verdict.
+static void quick_send_to_hq()
+{
+    HqConfig c;
+    char path[40], url[160], name[32];
+    snprintf(path, sizeof path, "/nfc/%s", s_last_uid);
+    if (!hq_config_load(&c) || !hq_config_url(&c, path, url, sizeof url)) {
+        lv_label_set_text(data_label, "No 'hq = ...' in\n/HttpRequests/config.txt");
+        return;                            // stay here, BOOT goes back
+    }
+    snprintf(name, sizeof name, "NFC %s", s_last_uid);
+    Serial.printf("[nfc-quick] -> HQ %s\n", path);
+    http_requests_run(name, "POST", url, true);
+}
+
 void nfc_screen_quick_scan()
 {
     nfc_screen_show();                 // syncs nfc_powered with hardware, loads screen
     s_from_clock = true;
     if (!nfc_powered) {
         instance.powerControl(POWER_NFC, true);
-        instance.initNFC();
+        delay(20);                 // let the chip come up before init
         nfc_powered = true;
         lv_obj_add_state(toggle_sw, LV_STATE_CHECKED);
     }
+    instance.initNFC();            // always: fresh RFAL state, no leftovers
+    s_last_uid[0] = '\0';
     s_quick          = true;
     s_quick_start_ms = millis();
     s_card_ready     = false;
@@ -419,6 +444,15 @@ void nfc_screen_quick_scan()
 
 
 bool nfc_screen_opened_from_clock() { return s_from_clock; }
+
+// A real tag: RFAL is in ACTIVATED state and the device has a UID.
+// Guards against activations without a tag (seen right after power-on).
+static bool active_tag_ok()
+{
+    rfalNfcDevice *dev = nullptr;
+    if (NFCReader.rfalNfcGetActiveDevice(&dev) != ST_ERR_NONE || !dev) return false;
+    return dev->nfcidLen >= 4;
+}
 
 void nfc_screen_worker()
 {
@@ -439,16 +473,32 @@ void nfc_screen_worker()
 
     if (s_card_ready) {
         s_card_ready = false;
+
+        if (!active_tag_ok()) {                    // no real tag: keep scanning
+            Serial.println("[nfc] false activation, rescanning");
+            NFCReader.rfalNfcDeactivate(false);
+            start_discovery();
+            return;
+        }
+
         nfc_process_card();
+
+        if (s_quick) {
+            NFCReader.rfalNfcDeactivate(false);   // back to IDLE, no new discovery
+            s_read_state = NFC_IDLE;
+            Serial.printf("[nfc-quick] tag read %s after %lu ms\n",
+                          s_last_uid, (unsigned long)(millis() - s_quick_start_ms));
+            quick_buzz();
+            quick_power_off();
+            if (s_last_uid[0]) quick_send_to_hq();
+            else Serial.println("[nfc-quick] empty UID, not sent");
+            return;
+        }
+
         NFCReader.rfalNfcDeactivate(true);
         NFCReader.rfalNfcaPollerSleep();
         s_read_state = NFC_IDLE;
         set_read_btn_scanning(false);
-        if (s_quick) {
-            Serial.println("[nfc-quick] tag read");
-            quick_buzz();
-            quick_power_off();
-        }
     } else if (s_quick && millis() - s_quick_start_ms > QUICK_TIMEOUT_MS) {
         Serial.println("[nfc-quick] timeout");
         quick_power_off();

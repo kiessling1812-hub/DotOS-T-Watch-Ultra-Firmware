@@ -40,6 +40,7 @@ static const uint32_t RQ_BT_WAIT_MS  = 4000;  // time for BLE to shut down
 static const uint32_t RQ_JOIN_MS     = 15000; // WiFi association timeout
 static const int      RQ_UPDATE_ROW  = -1;    // row id of "Update list"
 static const int      RQ_HUE_ROW    = -2;     // row id of "Hue"
+static const int      RQ_EXT_ROW    = -3;     // request from outside (NFC)
 static const uint32_t FX_FRAME_MS    = 90;    // animation speed
 static const int      FX_BLINKS      = 5;     // ACCESS GRANTED/DENIED flashes
 static const int      FX_HOLD_FRAMES = 15;    // verdict stays ~2 s, then closes
@@ -66,6 +67,9 @@ struct HttpReq {
 static HttpReq s_req[RQ_MAX];
 static int     s_req_n = 0;
 static HttpReq s_update;                 // the "Update list" pseudo-request
+static HttpReq s_ext;                    // request from outside (NFC)
+static String  s_ext_reply;              // server text, shown in the verdict
+static bool    s_return_clock = false;   // after the verdict go to the clock
 static char    s_ssid[33]      = "";
 static char    s_pw[64]        = "";
 static char s_hq[100] = "";            // hq = http://IP:8080 (без '/' в конце)
@@ -192,6 +196,17 @@ static void fx_close()
     if (s_fx) lv_obj_add_flag(s_fx, LV_OBJ_FLAG_HIDDEN);
 }
 
+// Overlay finished: close it, and leave to the clock if we were launched
+// from outside (NFC) and the user is still here.
+static void fx_done()
+{
+    fx_close();
+    if (s_return_clock) {
+        s_return_clock = false;
+        if (http_requests_is_active()) clock_screen_show();
+    }
+}
+
 static void fx_verdict(bool ok, const char *result)
 {
     lv_color_t col = ok ? C_OK : C_ERR;
@@ -248,12 +263,12 @@ static void on_fx(lv_timer_t *)
         if (s_blink == 0) s_hold = FX_HOLD_FRAMES;
         return;
     }
-    if (s_hold > 0 && --s_hold == 0) fx_close();
+    if (s_hold > 0 && --s_hold == 0) fx_done();
 }
 
 static void on_fx_click(lv_event_t *)
 {
-    if (s_state == RQ_IDLE) fx_close();   // tap closes the verdict early
+    if (s_state == RQ_IDLE) fx_done();   // tap closes the verdict early
 }
 
 // ---- file --------------------------------------------------------------------
@@ -393,6 +408,7 @@ static int do_http(const HttpReq &r, bool save_as_list)
 
     int code = http.sendRequest(r.method, (uint8_t *)r.body, strlen(r.body));
     if (save_as_list && code == 200) code = save_list_body(http);
+    else if (&r == &s_ext && code > 0) s_ext_reply = http.getString();
     http.end();
     delete tls;
     return code;
@@ -437,12 +453,15 @@ static void start(int i)
         s_update.body[0] = '\0';
         s_cur = &s_update;
         s_is_update = true;
+    } else if (i == RQ_EXT_ROW) {
+        s_cur = &s_ext;
+        s_is_update = false;
     } else {
         if (i < 0 || i >= s_req_n) return;
         s_cur = &s_req[i];
         s_is_update = false;
     }
-
+    
     if (usb_sd_is_running()) {
         set_status("Unplug the USB cable first\n(SD card is shared with PC)", C_ERR);
         s_cur = nullptr;
@@ -520,6 +539,10 @@ static void on_tick(lv_timer_t *)
                 snprintf(txt, sizeof txt, "SD write failed");
             else
                 snprintf(txt, sizeof txt, "%s", HTTPClient::errorToString(code).c_str());
+            if (s_cur == &s_ext && s_ext_reply.length()) {
+                s_ext_reply.trim();
+                snprintf(txt, sizeof txt, "%.60s", s_ext_reply.c_str());
+            }
             finish(txt, ok);
         } else if (millis() - s_t0 > RQ_JOIN_MS) {
             snprintf(txt, sizeof txt, "can't join %s", s_ssid);
@@ -708,3 +731,22 @@ void http_requests_show()
 }
 
 bool http_requests_is_active() { return s_screen && lv_screen_active() == s_screen; }
+
+void http_requests_run(const char *name, const char *method, const char *url,
+                       bool return_to_clock)
+{
+    if (!s_screen) http_requests_create();
+    if (s_state != RQ_IDLE) return;          // already busy with a request
+    fx_close();
+    load_file();                             // wifi from config.txt, list behind the overlay
+    build_list();
+    copy_field(s_ext.name,   sizeof s_ext.name,   name);
+    copy_field(s_ext.method, sizeof s_ext.method, method);
+    copy_field(s_ext.url,    sizeof s_ext.url,    url);
+    s_ext.body[0] = '\0';
+    s_ext_reply = "";
+    lv_scr_load(s_screen);
+    start(RQ_EXT_ROW);
+    // only if it really started (USB / no wifi errors stay on the list screen)
+    s_return_clock = return_to_clock && s_state != RQ_IDLE;
+}
