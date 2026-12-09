@@ -2963,6 +2963,20 @@ static void dim_reset_activity()
     }
 }
 
+// BOOT short press on the clock: put the panel fully off right now. It goes
+// into the same state the battery saver uses (wake blocker, LVGL refresh paused,
+// 80 MHz, light sleep), so any normal wake source brings it back: a tap, a BOOT
+// press, raising the wrist, or an NFC tag. s_is_dimmed is set too, so the dim
+// timer doesn't put its swipe gate over a panel that is already off.
+static void display_off_now()
+{
+    s_is_dimmed    = true;
+    s_dimmed_at_ms = millis();
+    s_dim_input_ms = s_dimmed_at_ms;
+    instance.setBrightness(s_dim_brightness);
+    display_off();
+}
+
 // Keep-awake: some screens are meant to be watched without touching (the
 // compass, the presence radar), so they must not dim out or fall back to the
 // home clock under the inactivity timer. They raise this while shown and drop
@@ -4632,7 +4646,7 @@ static void do_boot_back_action()
         if (argus_mode_current() != ArgusMode::Daily) tools_screen_show();
         else clock_screen_show();     // Daily gates Tools; fall back to the clock
     } else if (lv_screen_active() == clock_screen) {
-        nfc_screen_quick_scan();      // from the clock, BOOT = quick NFC scan
+        display_off_now();            // from the clock, BOOT = screen off (NFC is hands-free now)
     } else {
         clock_screen_show();
     }
