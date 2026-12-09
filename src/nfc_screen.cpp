@@ -43,12 +43,19 @@ static bool         s_card_ready  = false;
 static uint8_t      s_raw_buf[512];
 static char         s_last_uid[24] = "";    // "0431EF01974A10" for HQ
 static bool         s_from_clock  = false;  // opened by BOOT from the clock
+static bool         s_bg_armed    = false;  // background wake-up mode is running
+static uint32_t     s_bg_wakes    = 0;      // antenna wake-ups since boot
 
 // Called by the RFAL state machine (from within rfalNfcWorker)
 static void on_rfal_notify(rfalNfcState st)
 {
-    if (st == RFAL_NFC_STATE_ACTIVATED)
+    if (st == RFAL_NFC_STATE_ACTIVATED) {
         s_card_ready = true;
+    } else if (st == RFAL_NFC_STATE_POLL_TECHDETECT && s_bg_armed) {
+        // Only reached from wake-up mode: the antenna saw something
+        s_bg_wakes++;
+        Serial.printf("[nfc-bg] antenna wake #%lu\n", (unsigned long)s_bg_wakes);
+    }
 }
 
 static void start_discovery()
@@ -343,6 +350,7 @@ void nfc_screen_create()
 
 void nfc_screen_show()
 {   
+    nfc_bg_disarm();               // the NFC screen / quick scan owns the reader now
     s_from_clock = false;          // ← добавить: normal entry from Apps/radio chain
     bool hw_on = instance.pmu.isEnableDLDO1();
     nfc_powered = hw_on;
@@ -506,3 +514,108 @@ void nfc_screen_worker()
         clock_screen_show();          // don't leave the NFC screen hanging
     }
 }
+
+// ---- Background tag watch: ST25R3916 low-power wake-up mode -----------------
+// Armed by main.cpp. The chip checks the antenna on its own timer with the RF
+// field OFF and raises NFC_INT (GPIO5) only when the antenna amplitude changes.
+// RFAL then polls ~0.5 s: a tag -> ACTIVATED, nothing -> back to wake-up mode.
+static bool     s_bg_owns_power   = false;  // we powered NFC, so we power it off
+static uint32_t s_bg_last_read_ms = 0;
+static const uint32_t BG_REARM_COOLDOWN_MS = 3000;  // don't re-read the same tap
+
+static void bg_start_discovery()
+{
+    rfalNfcDiscoverParam p;
+    memset(&p, 0, sizeof(p));
+    p.devLimit      = 1;
+    p.techs2Find    = RFAL_NFC_POLL_TECH_A;
+    p.GBLen         = RFAL_NFCDEP_GB_MAX_LEN;
+    p.notifyCb      = on_rfal_notify;
+    p.totalDuration = 500U;                   // poll after a wake, then back to WU
+    p.wakeupEnabled       = true;
+    p.wakeupConfigDefault = false;
+    rfalWakeUpConfig &w   = p.wakeupConfig;
+    w.period      = RFAL_WUM_PERIOD_200MS;    // default 500 ms is too slow for a tap
+    w.irqTout     = false;
+    w.swTagDetect = false;                    // HW compare: IRQ only on a real change
+    w.indAmp.enabled    = true;
+    w.indAmp.delta      = 2U;                 // sensitivity: bigger = fewer false wakes
+    w.indAmp.reference  = RFAL_WUM_REFERENCE_AUTO;
+    w.indAmp.autoAvg    = true;               // follow slow drift (wrist, temperature)
+    w.indAmp.aaInclMeas = true;
+    w.indAmp.aaWeight   = RFAL_WUM_AA_WEIGHT_16;
+    ReturnCode r = NFCReader.rfalNfcDiscover(&p);
+    Serial.printf("[nfc-bg] wake-up mode -> %d\n", (int)r);
+}
+
+void nfc_bg_arm()
+{
+    if (s_bg_armed) return;
+    // NFC already in use (toggle on, quick scan, read/write): leave it alone
+    if (instance.pmu.isEnableDLDO1() || s_quick || s_read_state != NFC_IDLE) return;
+    if (s_bg_last_read_ms && millis() - s_bg_last_read_ms < BG_REARM_COOLDOWN_MS) return;
+
+    instance.powerControl(POWER_NFC, true);
+    delay(20);                                // let the chip come up before init
+    if (!instance.initNFC()) {
+        instance.powerControl(POWER_NFC, false);
+        Serial.println("[nfc-bg] init failed");
+        return;
+    }
+    s_bg_owns_power = true;
+    s_card_ready    = false;
+    s_bg_armed      = true;
+    bg_start_discovery();
+}
+
+void nfc_bg_disarm()
+{
+    if (!s_bg_armed) return;
+    s_bg_armed = false;
+    NFCReader.rfalNfcDeactivate(false);       // also stops wake-up mode
+    if (s_bg_owns_power) instance.powerControl(POWER_NFC, false);
+    s_bg_owns_power = false;
+    Serial.println("[nfc-bg] off");
+}
+
+bool nfc_bg_is_armed() { return s_bg_armed; }
+
+bool nfc_bg_is_waiting()
+{
+    return s_bg_armed && NFCReader.rfalNfcGetState() == RFAL_NFC_STATE_WAKEUP_MODE;
+}
+
+uint32_t nfc_bg_wakes() { return s_bg_wakes; }
+
+bool nfc_bg_worker()
+{
+    if (!s_bg_armed) return false;
+    NFCReader.rfalNfcWorker();
+    if (!s_card_ready) return false;
+    s_card_ready = false;
+
+    if (!active_tag_ok()) {                   // activation without a real tag
+        Serial.println("[nfc-bg] false activation");
+        NFCReader.rfalNfcDeactivate(false);
+        bg_start_discovery();
+        return false;
+    }
+
+    // UID only: fast, works even if the tag is already gone again
+    rfalNfcDevice *dev = nullptr;
+    NFCReader.rfalNfcGetActiveDevice(&dev);
+    int u = 0;
+    s_last_uid[0] = '\0';
+    for (int i = 0; i < dev->nfcidLen && u < (int)sizeof(s_last_uid) - 2; i++)
+        u += snprintf(s_last_uid + u, sizeof(s_last_uid) - u, "%02X", dev->nfcid[i]);
+    hexhound_note_nfc();
+
+    Serial.printf("[nfc-bg] tag %s (wakes so far %lu)\n",
+                  s_last_uid, (unsigned long)s_bg_wakes);
+    s_bg_last_read_ms = millis();
+    nfc_bg_disarm();                          // power off before Wi-Fi comes up
+    quick_buzz();
+    return s_last_uid[0] != '\0';
+}
+
+void nfc_bg_send() { quick_send_to_hq(); }

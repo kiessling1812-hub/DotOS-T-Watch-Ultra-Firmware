@@ -4788,6 +4788,22 @@ static void nav_attach_active_screen()
     }
 }
 
+// ---- Hands-free NFC: tag watch in ST25R3916 wake-up mode --------------------
+// Armed while the clock face is shown or the panel is off; disarmed inside any
+// other app so it never fights the NFC / Wi-Fi / radio screens. A tag read
+// wakes the screen and goes to HQ the same way as the BOOT quick scan.
+static void nfc_bg_tick()
+{
+    bool want = s_display_off || lv_screen_active() == clock_screen;
+    if (want) nfc_bg_arm();
+    else      nfc_bg_disarm();
+
+    if (nfc_bg_worker()) {
+        dim_reset_activity();   // panel on, full brightness, restart dim timer
+        nfc_bg_send();          // Wi-Fi + animation + verdict, back to the clock
+    }
+}
+
 // ---- Idle light sleep -------------------------------------------------------
 // With the panel off and every radio quiet, the chip sleeps up to 1 s per loop
 // instead of spinning on delay(40). Touch, the PMU (power key / charger) and
@@ -4806,7 +4822,7 @@ static const char *idle_sleep_blocker()
     if (wm != WIFI_MODE_NULL)          return "wifi";
     if (btStarted())                   return "bt";
     if (gps_screen_is_powered())       return "gps";
-    if (instance.pmu.isEnableDLDO1())  return "nfc";
+    if (instance.pmu.isEnableDLDO1() && !nfc_bg_is_waiting()) return "nfc";
     if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
     if (alarm_is_ringing())            return "alarm";
     if (s_motion_accel_started)        return "motion";
@@ -4815,9 +4831,16 @@ static const char *idle_sleep_blocker()
 
 static void idle_light_sleep(uint32_t max_ms)
 {
+    // NFC tag watch: the ST25R3916 raises NFC_INT (active HIGH) on an antenna change
+    const bool nfc_wake = nfc_bg_is_waiting();
+
     for (gpio_num_t p : kWakePins) {
         gpio_intr_disable(p);                       // no ISR storm on a held-low line
         gpio_wakeup_enable(p, GPIO_INTR_LOW_LEVEL);
+    }
+    if (nfc_wake) {
+        gpio_intr_disable((gpio_num_t)NFC_INT);
+        gpio_wakeup_enable((gpio_num_t)NFC_INT, GPIO_INTR_HIGH_LEVEL);
     }
     esp_sleep_enable_gpio_wakeup();
     esp_sleep_enable_timer_wakeup((uint64_t)max_ms * 1000ULL);
@@ -4830,6 +4853,11 @@ static void idle_light_sleep(uint32_t max_ms)
         gpio_wakeup_disable(p);
         gpio_set_intr_type(p, GPIO_INTR_NEGEDGE);   // back to attachInterrupt(FALLING)
         gpio_intr_enable(p);
+    }
+    if (nfc_wake) {
+        gpio_wakeup_disable((gpio_num_t)NFC_INT);
+        gpio_set_intr_type((gpio_num_t)NFC_INT, GPIO_INTR_POSEDGE);  // RFAL uses RISING
+        gpio_intr_enable((gpio_num_t)NFC_INT);
     }
     instance.resumeIrqsAfterSleep();                // touch / PMU edges missed while asleep
 }
@@ -4876,6 +4904,7 @@ void loop()
     }
 
     motion_wake_poll();   // accel-driven wake; no-op when toggle is off
+    nfc_bg_tick();        // hands-free NFC tag watch (clock face / panel off)
     ans::service_gpx_rx(); // flush a BLE-received GPX route to /gpx (no-op if none)
     timezone_bg_tick();   // apply background WiFi NTP/geolocation results
     // Cheap on every iteration (an indev_state read + a millis() compare);
