@@ -1020,6 +1020,14 @@ void LilyGoUltra::wakeupDisplay()
     LilyGoDispQSPI::wakeup();
 }
 
+void LilyGoUltra::resumeIrqsAfterSleep()
+{
+    EventBits_t bits = 0;
+    if (digitalRead(PMU_INT) == LOW) bits |= HW_IRQ_POWER;
+    if (digitalRead(TP_INT)  == LOW) bits |= HW_IRQ_TOUCHPAD;
+    if (bits) xEventGroupSetBits(_event, bits);
+}
+
 uint32_t LilyGoUltra::getDeviceProbe()
 {
     return devices_probe;

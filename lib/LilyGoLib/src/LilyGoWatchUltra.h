@@ -468,6 +468,10 @@ public:
      */
     void wakeupTouch();
 
+    // Light sleep: an IRQ edge that arrives while the chip sleeps is lost, so
+    // re-raise the event bits for touch / PMU lines that are still held low.
+    void resumeIrqsAfterSleep();
+
     /**
      * @brief Set haptic effects.
      *

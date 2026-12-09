@@ -46,6 +46,8 @@ void clock_screen_set_motion_sensitivity(int level);   // 1 (big movement) .. 5 
 void clock_screen_set_auto_brightness(bool on);        // follow the sun
 void clock_screen_set_battery_saver(bool on);          // "Auto turn off display": screen fully off 1 min after the dim
 bool clock_screen_has_sun_location();                  // a GPS fix has been saved
+int clock_screen_sleep_pct();                          // % of uptime in idle light sleep
+const char *clock_screen_sleep_block();                // "ok" or why it stays awake
 void clock_screen_restore_brightness();                // apply the active brightness now
 void clock_screen_set_manual_override(bool on);
 void clock_screen_apply_manual_time(int year, int mon, int day, int hour, int min);
@@ -153,11 +155,13 @@ static void settings_update_sysinfo()
         "Batt : %d%%%s\n"
         "Drain: %s\n"
         "Off  : %d%% of run\n"
+        "Sleep: %d%% (%s)\n"
         "Up   : %luh %02lum %02lus\n"
         "Det  : %d record(s), %dd max",
         heap_kb, low, ps_free, ps_total,
         batt, chg,
         drn, off_pct,
+        clock_screen_sleep_pct(), clock_screen_sleep_block(),
         (unsigned long)(up / 3600), (unsigned long)((up % 3600) / 60),
         (unsigned long)(up % 60),
         det, detlog::kMaxAgeDays);

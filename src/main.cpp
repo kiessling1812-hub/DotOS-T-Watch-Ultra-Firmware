@@ -103,7 +103,8 @@
 #include "drain_stats.h"     // battery drain slope, shown in System Info
 #include "charge_state.h"   // debounced Discharging/Charging/Topped readout
 #include "detect_log_sd.h"   // detection-log retention sweep
-#include <esp_wifi.h>   // esp_wifi_get_mode() for live WiFi-mode reads
+#include <esp_sleep.h>     // idle light sleep
+#include <driver/gpio.h>   // GPIO wake-up for idle light sleep
 #include "threat_radar_screen.h"
 #include "tracker_rep.h"
 #include "counter_tail.h"
@@ -3634,6 +3635,11 @@ void setup()
     instance.begin();
     coex_log_heap("after-instance-begin");
     instance.powerControl(POWER_NFC, false); // ensure NFC is off on boot
+    // Battery: instance.begin() powers EVERY rail. Cut what nobody uses until
+    // a screen asks for it (GPS screen / sound code power these on themselves).
+    instance.powerControl(POWER_GPS, false);    // u-blox otherwise searches satellites forever
+    instance.powerControl(POWER_SPEAK, false);  // amp rail; sfx/alarm/music re-enable it
+    radio.sleep();                              // SX1262: standby -> sleep
     beginLvglHelper(instance);
     // Raise the scroll threshold so a tap that drifts a few pixels still registers
     // as a click, not a scroll. Fixes finicky buttons inside scrollable pages (e.g.
@@ -4145,7 +4151,8 @@ void setup()
     // WiFi coming up later COEXISTS instead of hanging. Matches upstream r3dfish;
     // the mutual-exclusion guards are compiled out via radio_coexist.h. If this
     // ever hangs the watch, flip ARGUS_RADIO_COEXIST to 0 and reflash.
-    if (!boot_guard_safe_mode()) ble_scan_boot_keepalive();
+    // EXPERIMENT (battery): no BLE keep-alive at boot, so idle light sleep can run.
+    //if (!boot_guard_safe_mode()) ble_scan_boot_keepalive();
     coex_log_heap("after-ble");
 #endif
 
@@ -4781,6 +4788,60 @@ static void nav_attach_active_screen()
     }
 }
 
+// ---- Idle light sleep -------------------------------------------------------
+// With the panel off and every radio quiet, the chip sleeps up to 1 s per loop
+// instead of spinning on delay(40). Touch, the PMU (power key / charger) and
+// BOOT wake it at once; the timer keeps the clock and the alarm ticking.
+static const gpio_num_t kWakePins[] = {
+    (gpio_num_t)TP_INT, (gpio_num_t)PMU_INT, GPIO_NUM_0 };
+static constexpr uint32_t IDLE_SLEEP_MAX_MS = 1000;
+static uint64_t    s_slept_us    = 0;
+static const char *s_sleep_block = "-";   // last reason it stayed awake with the screen off
+
+// nullptr = allowed to sleep, otherwise a short reason (shown in System Info).
+static const char *idle_sleep_blocker()
+{
+    if (instance.pmu.isVbusIn())       return "usb";
+    wifi_mode_t wm = WIFI_MODE_NULL; esp_wifi_get_mode(&wm);
+    if (wm != WIFI_MODE_NULL)          return "wifi";
+    if (btStarted())                   return "bt";
+    if (gps_screen_is_powered())       return "gps";
+    if (instance.pmu.isEnableDLDO1())  return "nfc";
+    if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
+    if (alarm_is_ringing())            return "alarm";
+    if (s_motion_accel_started)        return "motion";
+    return nullptr;
+}
+
+static void idle_light_sleep(uint32_t max_ms)
+{
+    for (gpio_num_t p : kWakePins) {
+        gpio_intr_disable(p);                       // no ISR storm on a held-low line
+        gpio_wakeup_enable(p, GPIO_INTR_LOW_LEVEL);
+    }
+    esp_sleep_enable_gpio_wakeup();
+    esp_sleep_enable_timer_wakeup((uint64_t)max_ms * 1000ULL);
+
+    int64_t t0 = esp_timer_get_time();
+    esp_light_sleep_start();
+    s_slept_us += (uint64_t)(esp_timer_get_time() - t0);
+
+    for (gpio_num_t p : kWakePins) {
+        gpio_wakeup_disable(p);
+        gpio_set_intr_type(p, GPIO_INTR_NEGEDGE);   // back to attachInterrupt(FALLING)
+        gpio_intr_enable(p);
+    }
+    instance.resumeIrqsAfterSleep();                // touch / PMU edges missed while asleep
+}
+
+// For Settings > System Info.
+int clock_screen_sleep_pct()
+{
+    uint32_t up_ms = millis();
+    return up_ms ? (int)(s_slept_us / 1000ULL * 100ULL / up_ms) : 0;
+}
+const char *clock_screen_sleep_block() { return s_sleep_block; }
+
 void loop()
 {
     instance.loop(); // required for power button and PMU event dispatch
@@ -5077,7 +5138,10 @@ void loop()
     // — fast enough that a wrist-raise or tap wakes the screen without lag.
     if (s_display_off) {
         lv_task_handler();
-        delay(40);
+        const char *why = idle_sleep_blocker();
+        s_sleep_block = why ? why : "ok";
+        if (why) delay(40);
+        else     idle_light_sleep(IDLE_SLEEP_MAX_MS);
         return;
     }
 
