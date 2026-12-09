@@ -2652,7 +2652,7 @@ bool clock_screen_has_sun_location() { return s_loc_valid; }
 //
 // The automatic low-battery saver (below 20%) uses the same mechanism but a much
 // shorter delay: when the cell is nearly empty every second of lit panel counts.
-static constexpr uint32_t AUTO_OFF_AFTER_MS     = 60000;   // the user's option
+static constexpr uint32_t AUTO_OFF_AFTER_MS     = 0;   // the user's option
 static constexpr uint32_t LOW_BATT_OFF_AFTER_MS = 10000;   // automatic, under 20%
 static bool      s_batt_saver   = false;
 static bool      s_display_off  = false;
