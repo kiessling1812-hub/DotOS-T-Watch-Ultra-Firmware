@@ -37,6 +37,7 @@ bool hq_config_load(HqConfig *c)
         if      (key.equalsIgnoreCase("wifi"))  copy_val(c->wifi,  sizeof c->wifi,  val);
         else if (key.equalsIgnoreCase("hq"))    copy_val(c->hq,    sizeof c->hq,    val);
         else if (key.equalsIgnoreCase("token")) copy_val(c->token, sizeof c->token, val);
+        else if (key.equalsIgnoreCase("ota"))   copy_val(c->ota,   sizeof c->ota,   val);
     }
     f.close();
 

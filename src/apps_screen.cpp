@@ -74,6 +74,7 @@ void health_screen_show();
 void flashlight_screen_show();
 void http_requests_show();
 void settings_screen_show();
+void ota_screen_show();
 
 static const lv_color_t AW   = lv_color_hex(0xFFFFFF);            // title text
 static const lv_color_t AG   = lv_color_hex(0x9A9A9A);            // secondary
@@ -139,6 +140,7 @@ const Entry ENTRIES[] = {
     L("HexHound",         CAT_APPS, pet_screen_show),
     L("Flashlight",       CAT_APPS, flashlight_screen_show),
     L("HTTP Requests",    CAT_APPS, http_requests_show),
+    L("Firmware OTA",     CAT_APPS, ota_screen_show),
     L("Meshtastic",       CAT_COMMS, meshtastic_screen_show),
     L("Pager 13:37",      CAT_COMMS, pager_screen_show),
     L("LoRa APRS",        CAT_COMMS, aprs_screen_show),

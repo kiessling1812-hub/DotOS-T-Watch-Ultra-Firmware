@@ -7,6 +7,7 @@ struct HqConfig {
     char wifi[33];
     char hq[96];      // base URL, trailing '/' stripped
     char token[64];
+    char ota[33];     // ArduinoOTA upload password (firmware over WiFi)
 };
 
 bool hq_config_load(HqConfig *c);   // false = SD busy / file missing
