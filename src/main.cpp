@@ -4825,7 +4825,7 @@ static const char *idle_sleep_blocker()
     if (instance.pmu.isEnableDLDO1() && !nfc_bg_is_waiting()) return "nfc";
     if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
     if (alarm_is_ringing())            return "alarm";
-    if (s_motion_accel_started)        return "motion";
+    //if (s_motion_accel_started)        return "motion";
     return nullptr;
 }
 
@@ -4833,6 +4833,10 @@ static void idle_light_sleep(uint32_t max_ms)
 {
     // NFC tag watch: the ST25R3916 raises NFC_INT (active HIGH) on an antenna change
     const bool nfc_wake = nfc_bg_is_waiting();
+    // Wrist-raise wake: the BHI260 raises SENSOR_INT (active HIGH) per sample,
+    // so it wakes the chip too; the short timer is a safety net for the 10 Hz stream.
+    const bool motion = s_motion_accel_started;
+    if (motion && max_ms > 200) max_ms = 200;
 
     for (gpio_num_t p : kWakePins) {
         gpio_intr_disable(p);                       // no ISR storm on a held-low line
@@ -4841,6 +4845,10 @@ static void idle_light_sleep(uint32_t max_ms)
     if (nfc_wake) {
         gpio_intr_disable((gpio_num_t)NFC_INT);
         gpio_wakeup_enable((gpio_num_t)NFC_INT, GPIO_INTR_HIGH_LEVEL);
+    }
+    if (motion) {
+        gpio_intr_disable((gpio_num_t)SENSOR_INT);
+        gpio_wakeup_enable((gpio_num_t)SENSOR_INT, GPIO_INTR_HIGH_LEVEL);
     }
     esp_sleep_enable_gpio_wakeup();
     esp_sleep_enable_timer_wakeup((uint64_t)max_ms * 1000ULL);
@@ -4859,7 +4867,12 @@ static void idle_light_sleep(uint32_t max_ms)
         gpio_set_intr_type((gpio_num_t)NFC_INT, GPIO_INTR_POSEDGE);  // RFAL uses RISING
         gpio_intr_enable((gpio_num_t)NFC_INT);
     }
-    instance.resumeIrqsAfterSleep();                // touch / PMU edges missed while asleep
+    if (motion) {
+        gpio_wakeup_disable((gpio_num_t)SENSOR_INT);
+        gpio_set_intr_type((gpio_num_t)SENSOR_INT, GPIO_INTR_POSEDGE);  // lib: attachInterrupt(RISING)
+        gpio_intr_enable((gpio_num_t)SENSOR_INT);
+    }
+    instance.resumeIrqsAfterSleep(motion);          // touch / PMU / sensor edges missed while asleep
 }
 
 // For Settings > System Info.
