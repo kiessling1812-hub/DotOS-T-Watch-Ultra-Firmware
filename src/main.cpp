@@ -4151,7 +4151,7 @@ void setup()
     // WiFi coming up later COEXISTS instead of hanging. Matches upstream r3dfish;
     // the mutual-exclusion guards are compiled out via radio_coexist.h. If this
     // ever hangs the watch, flip ARGUS_RADIO_COEXIST to 0 and reflash.
-    // EXPERIMENT (battery): no BLE keep-alive at boot, so idle light sleep can run.
+    // screen is off (~1.2%/h vs ~6%/h with BT up, measured 2026-12-09).
     //if (!boot_guard_safe_mode()) ble_scan_boot_keepalive();
     coex_log_heap("after-ble");
 #endif
