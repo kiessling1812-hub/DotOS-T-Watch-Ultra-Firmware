@@ -1,3 +1,91 @@
+# DotOS — Home Edition
+
+A personal fork of **[DotOS](https://github.com/Holrigue/ARGUS-DotOS)** for the **LILYGO T-Watch Ultra** that turns the watch into a **remote control for the home**: tap an NFC sticker and the lights go on, flip Hue rooms from the wrist, fire any HTTP request at your own home server, and flash new firmware over Wi-Fi without ever taking the watch off. Along the way it got a serious **battery rework**: the CPU now actually sleeps.
+
+> Everything DotOS, ARGUS and `13:37` do is still here (Dot watchface, Meshtastic, RF toolkit, detectors, …) — scroll down for the original DotOS README. This section only covers what the Home Edition adds.
+
+## What this fork adds
+
+### 🏷️ Hands-free NFC buttons
+Stick cheap NTAG stickers around the flat. **Touch one with the watch, no button press needed**: the watch buzzes, sends the tag's UID to your home server, and shows the server's reply (e.g. `Kitchen: on`).
+- The ST25R3916 sits in its **hardware wake-up mode**: it watches the antenna on its own timer with the RF field off and only wakes the ESP32 when something comes close. The CPU keeps light-sleeping in the meantime.
+- Works with the screen off and on the clock face; disarmed inside other apps so it never fights the NFC / radio screens.
+- Which tag does what is decided on the server (one text file), so re-assigning a sticker needs no reflash.
+
+### 🌐 HTTP Requests app
+A list of named HTTP requests on the SD card (`/HttpRequests/requests.txt`), each run with a "hacker" full-screen animation and an **ACCESS GRANTED / DENIED** verdict that shows the server's reply. The list can update itself from the server ("Update list").
+
+### 💡 Hue control through your home server
+A Hue screen with **Rooms / Lights** tabs and live on/off switches, also reachable as a Dot-face tile. The watch talks only to your home server, which talks to the Hue bridge — no Hue keys on the watch.
+
+### 📡 Firmware updates over Wi-Fi (OTA)
+**Apps → APPS → Firmware OTA** joins Wi-Fi and waits; on the PC just press **Upload** in PlatformIO (env `twatch_ultra_ota`). Progress bar on the wrist, then the watch restarts into the new image.
+- Uses the existing two 4 MB app slots: the new image goes to the free slot and is only switched to after its MD5 check — a failed upload leaves the old firmware running.
+- Password-protected (MD5 challenge, the password never crosses the network). Wi-Fi is off again as soon as you leave the screen.
+- Restart goes through the **PMU** (`instance.pmu.reset()`), not `ESP.restart()`: a CPU-only reset leaves the sensors and display in a state the boot code does not expect, and the watch boot-loops.
+
+### 🔋 Battery: the CPU finally sleeps
+Stock firmware never put the ESP32-S3 to sleep and kept Bluetooth up all the time. This fork:
+- **light-sleeps the CPU whenever the screen is off** and no radio is busy, waking on touch, BOOT, the power key, a wrist raise (BHI260 motion) or an NFC tag;
+- powers down the rails nobody uses at boot (GPS, speaker amp, LoRa to sleep);
+- brings Bluetooth up **only on demand** (BT screens, BLE detectors) instead of a permanent keep-alive;
+- shows `Drain`, `Off` and `Sleep: N% (reason)` under Settings → System → System Info.
+
+In our A/B test the idle drain dropped from **~6 %/h to ~1.2 %/h** — CPU sleep was the big win, not the radios. Trade-off: no permanent phone link. Notify (phone notifications) still works if you turn it on, but it keeps Bluetooth up and blocks sleep (~5× the drain).
+
+### Small things
+- **BOOT on the clock face = screen off** (any wake source turns it back on). Elsewhere BOOT is still "back", a long press still goes home.
+- **Flashlight** Dot-face tile (swipe up/down = brightness).
+- **Wrist-raise wake** works together with sleep.
+
+## Home server protocol
+
+The watch side is plain HTTP, so any small server will do (ours is a FastAPI app on a Raspberry Pi, not published). The watch calls:
+
+| Call | Purpose | Reply |
+|---|---|---|
+| `GET {hq}/{requests_file}?token=…` | download the HTTP Requests list | text, one request per line |
+| `POST {hq}/nfc/{UID}?token=…` | an NFC tag was touched (UID in hex, e.g. `04A1B2C3D4E5F6`) | short text shown on the watch |
+| `GET {hq}/hue/status?token=…` | Hue rooms/lights | lines `kind\|name\|label\|on\|bri\|reachable` |
+| `POST {hq}/hue/on` / `off` `?room=…` or `?light=…` `&token=…` | switch a room or light | 2xx = OK |
+
+Watch config lives on the SD card in `/HttpRequests/config.txt`:
+
+```ini
+wifi          = MyHomeWiFi        # password comes from /Settings/wifi_passwords.txt
+hq            = http://192.168.1.10:8080
+token         = <shared secret, same as on the server>
+requests_file = requests.txt
+ota           = <firmware upload password>
+```
+
+`requests.txt` lines look like `Name | METHOD | URL`.
+
+## OTA setup (PC side, once)
+
+1. Flash this firmware once over USB (`twatch_ultra` env).
+2. Add `ota = …` to `config.txt`.
+3. Set two environment variables (kept out of the repo on purpose) and allow the upload port — in an **administrator** PowerShell:
+   ```powershell
+   setx TWATCH_OTA_PASS "same password as ota= on the watch"
+   setx TWATCH_IP "192.168.x.y"        # shown on the Firmware OTA screen
+   New-NetFirewallRule -DisplayName "T-Watch OTA 3233" -Direction Inbound -Protocol TCP -LocalPort 3233 -Profile Private -Action Allow
+   ```
+   Restart VS Code afterwards so PlatformIO sees the variables.
+4. On the watch open **Firmware OTA**, then press **Upload** (`twatch_ultra_ota` is the default env). Cable flashing: Project Tasks → `twatch_ultra` → Upload.
+
+Once a watch runs from `app1` (shown on the OTA screen), always flash by cable with the full set (`boot_app0.bin` included); writing only `firmware.bin` at `0x10000` won't be booted.
+
+## Status
+
+A hobby project, used daily on one watch. No prebuilt releases — build with PlatformIO. Issues and ideas are welcome.
+
+---
+
+*Original DotOS README below.*
+
+---
+
 # DotOS
 
 **DotOS** is a [Nothing OS](https://nothing.tech/)–inspired firmware for the LILYGO T-Watch Ultra — an ESP32-S3 smartwatch (AMOLED, LoRa, GNSS, NFC, full sensor suite) reskinned around a monochrome-with-red **dot-matrix watchface**, a glanceable dashboard, and a phone **health bridge**, with the full ARGUS anti-surveillance / RF toolkit and a Meshtastic client one swipe away.
