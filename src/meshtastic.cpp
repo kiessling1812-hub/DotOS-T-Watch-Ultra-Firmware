@@ -286,7 +286,7 @@ static size_t build_nodeinfo_payload(uint8_t *buf)
     ulen += pb_str(user + ulen, 2, s_long_name);      // long_name
     ulen += pb_str(user + ulen, 3, s_short_name);     // short_name (≤4 chars)
     ulen += pb_ld (user + ulen, 4, mac, 6);           // macaddr
-    ulen += pb_u32(user + ulen, 8, 255);              // hw_model = PRIVATE_HW
+    ulen += pb_u32(user + ulen, 5, 255);              // hw_model = PRIVATE_HW
 
     // Wrap in Data protobuf: portnum=4 (NODEINFO_APP), payload=user
     size_t n = 0;

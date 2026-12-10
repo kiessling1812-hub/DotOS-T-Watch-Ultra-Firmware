@@ -334,7 +334,7 @@ static lv_obj_t *make_field(const char *caption, int y, int max_len)
     lv_obj_set_style_text_color(lbl, ARGUS_TEXT, LV_PART_MAIN);
     lv_obj_set_style_text_font(lbl, theme_text_font(20), LV_PART_MAIN);
     lv_label_set_text(lbl, caption);
-    lv_obj_align(lbl, LV_ALIGN_TOP_MID, -185, y);
+    lv_obj_align(lbl, LV_ALIGN_TOP_LEFT, 19, y);
     lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_LEFT, LV_PART_MAIN);
 
     lv_obj_t *ta = lv_textarea_create(cfg_screen);
