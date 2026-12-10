@@ -23,6 +23,7 @@
 #include <time.h>
 #include <Arduino.h>          // millis()
 #include <esp_heap_caps.h>    // heap_caps_get_free_size / _total_size
+#include "nfc_screen.h"               // NFC wake / read counters
 
 // Defined in main.cpp
 void main_loop_request_lvgl_priority(int cycles);
@@ -156,12 +157,14 @@ static void settings_update_sysinfo()
         "Drain: %s\n"
         "Off  : %d%% of run\n"
         "Sleep: %d%% (%s)\n"
+        "NFC  : %lu wakes, %lu tags\n"
         "Up   : %luh %02lum %02lus\n"
         "Det  : %d record(s), %dd max",
         heap_kb, low, ps_free, ps_total,
         batt, chg,
         drn, off_pct,
         clock_screen_sleep_pct(), clock_screen_sleep_block(),
+        (unsigned long)nfc_bg_wakes(), (unsigned long)nfc_bg_reads(),
         (unsigned long)(up / 3600), (unsigned long)((up % 3600) / 60),
         (unsigned long)(up % 60),
         det, detlog::kMaxAgeDays);

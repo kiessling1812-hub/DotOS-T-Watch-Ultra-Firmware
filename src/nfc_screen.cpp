@@ -45,6 +45,7 @@ static char         s_last_uid[24] = "";    // "0431EF01974A10" for HQ
 static bool         s_from_clock  = false;  // opened by BOOT from the clock
 static bool         s_bg_armed    = false;  // background wake-up mode is running
 static uint32_t     s_bg_wakes    = 0;      // antenna wake-ups since boot
+static uint32_t     s_bg_reads    = 0;      // tags actually read since boot
 
 // Called by the RFAL state machine (from within rfalNfcWorker)
 static void on_rfal_notify(rfalNfcState st)
@@ -586,6 +587,7 @@ bool nfc_bg_is_waiting()
 }
 
 uint32_t nfc_bg_wakes() { return s_bg_wakes; }
+uint32_t nfc_bg_reads() { return s_bg_reads; }
 
 bool nfc_bg_worker()
 {
@@ -611,8 +613,9 @@ bool nfc_bg_worker()
     hexhound_note_nfc();
 
     Serial.printf("[nfc-bg] tag %s (wakes so far %lu)\n",
-                  s_last_uid, (unsigned long)s_bg_wakes);
-    s_bg_last_read_ms = millis();
+        s_last_uid, (unsigned long)s_bg_wakes);
+        s_bg_reads++;
+        s_bg_last_read_ms = millis();
     nfc_bg_disarm();                          // power off before Wi-Fi comes up
     quick_buzz();
     return s_last_uid[0] != '\0';

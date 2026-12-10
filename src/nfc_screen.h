@@ -17,3 +17,4 @@ bool nfc_bg_is_waiting();   // armed AND chip in wake-up mode -> ESP32 may sleep
 bool nfc_bg_worker();       // call from loop(); true = a tag was just read
 void nfc_bg_send();         // send the tag just read to HQ (after the screen is on)
 uint32_t nfc_bg_wakes();    // antenna wake-ups since boot (real + false)
+uint32_t nfc_bg_reads();    // tags actually read since boot
