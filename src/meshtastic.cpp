@@ -1604,6 +1604,8 @@ static void process_packet(const uint8_t *buf, size_t len,
 
 // --- Public API ---
 
+float meshtastic_get_freq_mhz() { return MESH_FREQ_MHZ; }
+
 void meshtastic_set_active(bool active)
 {
     s_active = active;

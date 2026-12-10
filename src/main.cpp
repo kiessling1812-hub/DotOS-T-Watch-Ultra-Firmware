@@ -4892,8 +4892,8 @@ static void idle_light_sleep(uint32_t max_ms)
 // For Settings > System Info.
 int clock_screen_sleep_pct()
 {
-    uint32_t up_ms = millis();
-    return up_ms ? (int)(s_slept_us / 1000ULL * 100ULL / up_ms) : 0;
+    int p = drain::tracker().sleep_pct();   // share of the current battery run
+    return p < 0 ? 0 : p;
 }
 const char *clock_screen_sleep_block() { return s_sleep_block; }
 
@@ -5164,7 +5164,8 @@ void loop()
             if (now_s - s_last_drain_s >= 30 || s_last_drain_s == 0) {
                 s_last_drain_s = now_s ? now_s : 1;
                 drain::tracker().sample(now_s, instance.pmu.getBatteryPercent(),
-                                        !instance.pmu.isVbusIn(), s_display_off);
+                                        !instance.pmu.isVbusIn(), s_display_off,
+                                        (uint32_t)(s_slept_us / 1000000ULL));
             }
         }
         mem_stats_tick();  // [mem] serial line every 30 s and on every radio change

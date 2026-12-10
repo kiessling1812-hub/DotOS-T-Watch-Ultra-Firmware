@@ -20,9 +20,10 @@ namespace drain {
 
 class Tracker {
 public:
-    // Call every few tens of seconds. now_s: seconds since boot. pct: 0..100.
-    // on_battery: no charger attached. screen_off: panel is off right now.
-    void sample(uint32_t now_s, int pct, bool on_battery, bool screen_off)
+
+    // slept_s: total seconds in light sleep since boot (a running counter).
+    void sample(uint32_t now_s, int pct, bool on_battery, bool screen_off,
+                uint32_t slept_s = 0)
     {
         if (!on_battery || pct < 0 || pct > 100) { active_ = false; return; }
         if (!active_) {
@@ -30,6 +31,7 @@ public:
             start_s_ = last_s_ = now_s;
             start_pct_ = pct_ = pct;
             off_s_ = 0;
+            slept_start_s_ = slept_s_ = slept_s;
             return;
         }
         uint32_t dt = now_s - last_s_;
@@ -38,6 +40,7 @@ public:
         if (screen_off && dt <= kMaxStepS) off_s_ += dt;
         last_s_ = now_s;
         pct_ = pct;
+        slept_s_ = slept_s;
     }
 
     bool     active()    const { return active_; }
@@ -71,12 +74,22 @@ public:
         return (int)(((uint64_t)off_s_ * 100u) / el);
     }
 
+        // Share of the run spent in light sleep, 0..100. -1 before any time passed.
+    int sleep_pct() const
+    {
+        uint32_t el = elapsed_s();
+        if (!active_ || el == 0) return -1;
+        uint32_t p = (uint32_t)(((uint64_t)(slept_s_ - slept_start_s_) * 100u) / el);
+        return p > 100 ? 100 : (int)p;
+    }
+
     static constexpr uint32_t kMinRunS  = 600;   // 10 min before a rate is shown
     static constexpr uint32_t kMaxStepS = 120;   // longest step counted as "off"
 
 private:
     bool     active_ = false;
     uint32_t start_s_ = 0, last_s_ = 0, off_s_ = 0;
+    uint32_t slept_start_s_ = 0, slept_s_ = 0;
     int      start_pct_ = 0, pct_ = 0;
 };
 
