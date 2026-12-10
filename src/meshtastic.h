@@ -223,6 +223,7 @@ void meshtastic_clear_messages();
 bool meshtastic_delete_message(int idx);
 
 float    meshtastic_get_rssi();
+float    meshtastic_get_freq_mhz();
 bool     meshtastic_get_cad();
 bool     meshtastic_is_active();
 uint32_t meshtastic_get_node_id();  // derived from ESP32 base MAC

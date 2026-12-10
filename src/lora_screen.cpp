@@ -103,7 +103,8 @@ static void on_lora_update(lv_timer_t *timer)
     lv_label_set_text(val_node_id, buf);
 
     // Static Meshtastic LongFast config
-    lv_label_set_text(val_frequency, "906.9 MHz");
+    snprintf(buf, sizeof(buf), "%.3f MHz", meshtastic_get_freq_mhz());
+    lv_label_set_text(val_frequency, buf);
     lv_label_set_text(val_bandwidth, "250 kHz");
     lv_label_set_text(val_tx_power,  "10 dBm");
 

@@ -37,9 +37,9 @@ bool configuration_screen_get_vibrate_dm();
 bool configuration_screen_get_vibrate_broadcast();
 bool configuration_screen_get_broadcast_location();
 
-// --- Radio config for Meshtastic LongFast (US 915 MHz band) ---
-// EU_868 users: change MESH_FREQ_MHZ to 869.525
-static const float   MESH_FREQ_MHZ = 906.875f;
+// --- Radio config for Meshtastic LongFast (EU_868 band) ---
+// US users: MESH_FREQ_MHZ = 906.875
+static const float   MESH_FREQ_MHZ = 869.525f;
 static const float   MESH_BW_KHZ   = 250.0f;
 static const uint8_t MESH_SF       = 11;
 static const uint8_t MESH_CR       = 5;    // 4/5
