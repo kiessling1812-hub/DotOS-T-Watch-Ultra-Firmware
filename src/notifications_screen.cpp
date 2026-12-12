@@ -18,6 +18,7 @@
 
 // Defined in main.cpp.
 void screen_return_to(lv_obj_t *scr);
+void ui_reset_dim_activity();   // restart the dim timer (public wrapper of dim_reset_activity)
 
 // Nothing-OS palette, matching the Dot watchface: pure white, neutral greys,
 // black, and a single red accent. Kept local so this shade reads like the face
@@ -41,6 +42,12 @@ static lv_obj_t *vol_pct;
 static lv_obj_t *usb_pill;             // USB-mount quick toggle
 static lv_obj_t *usb_lbl;
 static lv_obj_t *s_return = nullptr;   // screen to go back to when the shade closes
+
+// Slide-to-confirm overlay shown before Notify is ENABLED (see on_toggle).
+static lv_obj_t   *confirm_overlay = nullptr;
+static lv_obj_t   *confirm_slider  = nullptr;
+static lv_obj_t   *confirm_hint    = nullptr;   // "Slide to turn on  >>" inside the slider
+static lv_timer_t *confirm_timer   = nullptr;   // one-shot auto-cancel
 
 static int s_shown_count = -1;   // last rendered store count, so we rebuild lazily
 
@@ -271,11 +278,14 @@ static void on_platform(lv_event_t *)
 }
 
 // ---- toggle ----------------------------------------------------------------
-static void on_toggle(lv_event_t *)
+// Turning Notify ON keeps the BT controller up until the next reboot (the stack
+// is pinned), which blocks light sleep and drains the battery ~5x faster. So
+// enabling needs a deliberate slide-to-confirm; turning it OFF stays one tap.
+
+// The actual enable, run only when the confirm slide completes.
+static void notify_enable_confirmed()
 {
-    DeviceMode want = device_mode_is_daily_wear() ? DeviceMode::FieldTool
-                                                  : DeviceMode::DailyWear;
-    ModeAction acted = device_mode_set(want);
+    ModeAction acted = device_mode_set(DeviceMode::DailyWear);
     if (acted == ModeAction::BlockedWifiActive) {
         lv_label_set_text(status_label, "Turn WiFi off first - radios can't share");
         lv_obj_set_style_text_color(status_label, NOTHING_RED, LV_PART_MAIN);
@@ -283,6 +293,142 @@ static void on_toggle(lv_event_t *)
         update_status();
     }
     rebuild_list();
+}
+
+// Hide the overlay and disarm it: slider back to 0, timer stopped. Safe to call
+// any time (also when already hidden), so every exit path can just call it.
+static void confirm_hide()
+{
+    if (!confirm_overlay) return;
+    lv_obj_add_flag(confirm_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_slider_set_value(confirm_slider, 0, LV_ANIM_OFF);
+    lv_obj_set_style_text_opa(confirm_hint, LV_OPA_COVER, LV_PART_MAIN);
+    lv_timer_pause(confirm_timer);
+}
+
+static void confirm_show()
+{
+    lv_slider_set_value(confirm_slider, 0, LV_ANIM_OFF);
+    lv_obj_set_style_text_opa(confirm_hint, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(confirm_overlay, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_move_foreground(confirm_overlay);
+    lv_timer_reset(confirm_timer);
+    lv_timer_resume(confirm_timer);
+    ui_reset_dim_activity();
+}
+
+static void on_confirm_timeout(lv_timer_t *)
+{
+    confirm_hide();   // nothing enabled
+}
+
+static void on_confirm_slider(lv_event_t *e)
+{
+    lv_event_code_t code = lv_event_get_code(e);
+    int v = lv_slider_get_value(confirm_slider);
+
+    if (code == LV_EVENT_PRESSING || code == LV_EVENT_VALUE_CHANGED) {
+        // Visuals only - never confirm here. Keep the screen awake and the
+        // auto-cancel from firing mid-drag.
+        lv_timer_reset(confirm_timer);
+        ui_reset_dim_activity();
+        lv_obj_set_style_text_opa(confirm_hint, (lv_opa_t)(255 - v * 2), LV_PART_MAIN);
+    } else if (code == LV_EVENT_RELEASED) {
+        if (v >= 95) {
+            confirm_hide();
+            notify_enable_confirmed();
+        } else {
+            lv_slider_set_value(confirm_slider, 0, LV_ANIM_ON);   // snap back, no confirm
+            lv_obj_set_style_text_opa(confirm_hint, LV_OPA_COVER, LV_PART_MAIN);
+            lv_timer_reset(confirm_timer);
+        }
+    }
+}
+
+static void on_confirm_cancel(lv_event_t *) { confirm_hide(); }
+
+// Leaving the shade by any route (BOOT back, swipe, another screen) disarms it.
+static void on_screen_unload(lv_event_t *) { confirm_hide(); }
+
+static void on_toggle(lv_event_t *)
+{
+    if (device_mode_is_daily_wear()) {
+        device_mode_set(DeviceMode::FieldTool);   // OFF: immediate, no confirmation
+        update_status();
+        rebuild_list();
+        return;
+    }
+    confirm_show();   // ON: only after the slide completes
+}
+
+static void build_confirm_overlay()
+{
+    confirm_overlay = lv_obj_create(screen);
+    lv_obj_remove_style_all(confirm_overlay);
+    lv_obj_set_size(confirm_overlay, LV_PCT(100), LV_PCT(100));
+    lv_obj_set_style_bg_color(confirm_overlay, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(confirm_overlay, (lv_opa_t)217, LV_PART_MAIN);   // ~85%
+    lv_obj_add_flag(confirm_overlay, LV_OBJ_FLAG_CLICKABLE);   // swallow taps meant for the shade
+    lv_obj_clear_flag(confirm_overlay, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(confirm_overlay, LV_OBJ_FLAG_GESTURE_BUBBLE);   // no shade "close" swipe
+
+    lv_obj_t *title = lv_label_create(confirm_overlay);
+    lv_obj_set_style_text_font(title, theme_text_font(20), LV_PART_MAIN);
+    lv_obj_set_style_text_color(title, NOTHING_WHITE, LV_PART_MAIN);
+    lv_label_set_text(title, "Turn on Bluetooth?");
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, -110);
+
+    lv_obj_t *text = lv_label_create(confirm_overlay);
+    lv_obj_set_width(text, 320);
+    lv_label_set_long_mode(text, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_font(text, theme_text_font(16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(text, NOTHING_GREY, LV_PART_MAIN);
+    lv_obj_set_style_text_align(text, LV_TEXT_ALIGN_CENTER, LV_PART_MAIN);
+    lv_label_set_text(text, "Notifications keep Bluetooth on until the next reboot. "
+                            "Battery drains about 5x faster.");
+    lv_obj_align(text, LV_ALIGN_CENTER, 0, -50);
+
+    confirm_slider = lv_slider_create(confirm_overlay);
+    lv_obj_set_size(confirm_slider, 320, 44);
+    lv_obj_align(confirm_slider, LV_ALIGN_CENTER, 0, 30);
+    lv_slider_set_range(confirm_slider, 0, 100);
+    lv_obj_set_style_radius(confirm_slider, 22, LV_PART_MAIN);
+    lv_obj_set_style_radius(confirm_slider, 22, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(confirm_slider, lv_color_make(0x22, 0x22, 0x22), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(confirm_slider, NOTHING_RED, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(confirm_slider, NOTHING_WHITE, LV_PART_KNOB);
+    lv_obj_set_style_pad_all(confirm_slider, 4, LV_PART_KNOB);
+    lv_obj_set_style_anim_duration(confirm_slider, 200, LV_PART_MAIN);   // snap-back speed
+    // Only a drag that starts ON the knob counts. Without this a plain tap near
+    // the right end jumps the value to ~100 and would confirm on release.
+    lv_obj_add_flag(confirm_slider, LV_OBJ_FLAG_ADV_HITTEST);
+    lv_obj_set_ext_click_area(confirm_slider, 12);
+    lv_obj_clear_flag(confirm_slider, LV_OBJ_FLAG_GESTURE_BUBBLE);   // drag != shade swipe
+    lv_obj_add_event_cb(confirm_slider, on_confirm_slider, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(confirm_slider, on_confirm_slider, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(confirm_slider, on_confirm_slider, LV_EVENT_RELEASED, NULL);
+
+    confirm_hint = lv_label_create(confirm_slider);
+    lv_obj_set_style_text_font(confirm_hint, theme_text_font(16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(confirm_hint, NOTHING_GREY, LV_PART_MAIN);
+    lv_label_set_text(confirm_hint, "Slide to turn on  >>");
+    lv_obj_center(confirm_hint);
+
+    lv_obj_t *cancel = lv_obj_create(confirm_overlay);
+    lv_obj_remove_style_all(cancel);
+    lv_obj_set_size(cancel, 140, 44);
+    lv_obj_align(cancel, LV_ALIGN_CENTER, 0, 100);
+    lv_obj_add_flag(cancel, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(cancel, on_confirm_cancel, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *cancel_lbl = lv_label_create(cancel);
+    lv_obj_set_style_text_font(cancel_lbl, theme_text_font(16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(cancel_lbl, NOTHING_GREY, LV_PART_MAIN);
+    lv_label_set_text(cancel_lbl, "Cancel");
+    lv_obj_center(cancel_lbl);
+
+    confirm_timer = lv_timer_create(on_confirm_timeout, 6000, NULL);
+    lv_timer_pause(confirm_timer);
+    lv_obj_add_flag(confirm_overlay, LV_OBJ_FLAG_HIDDEN);
 }
 
 // ---- refresh timer ---------------------------------------------------------
@@ -425,6 +571,9 @@ void notifications_screen_create()
     lv_obj_center(clear_lbl);
 
     lv_obj_add_event_cb(screen, on_gesture, LV_EVENT_GESTURE, NULL);
+    lv_obj_add_event_cb(screen, on_screen_unload, LV_EVENT_SCREEN_UNLOAD_START, NULL);
+
+    build_confirm_overlay();   // last, so it sits above every other child
 
     refresh_timer = lv_timer_create(on_refresh, 1000, NULL);
 }
@@ -433,6 +582,7 @@ void notifications_screen_show()
 {
     lv_obj_t *from = lv_screen_active();
     if (from != screen) s_return = from;   // where swipe-up / back returns to
+    confirm_hide();                        // never reopen with the confirm armed
     show_brightness(settings_get_brightness());
     show_volume(music_player_get_volume());
     update_status();

@@ -127,12 +127,13 @@ void device_mode_restore_boot()
 {
     Preferences p;
     if (!p.begin("argusnotify", true)) return;
-    // Default-ON: a fresh watch (or one whose NVS was wiped by a full-erase
-    // flash) boots into DailyWear with notifications up, instead of staying in
-    // FieldTool until the user enables Notify by hand. A user who deliberately
-    // turned Notify off has en=false persisted (the key is present), so their
-    // choice is still respected - only the absent-key case defaults to on.
-    bool    en   = p.getBool("en", true);
+    // Default-OFF (battery decision): a fresh watch, or one whose NVS was wiped
+    // (full-erase flash, or boot_guard after 3 unfinished boots), boots with
+    // Notify OFF. Notify pins the BT controller until reboot, blocks light sleep
+    // and drains the battery ~5x faster, so it must be a deliberate choice. A
+    // user who enabled Notify still has en=true persisted and gets it restored
+    // as before - only the absent-key case defaults to off.
+    bool    en   = p.getBool("en", false);
     uint8_t plat = p.getUChar("plat", (uint8_t)NotifyPlatform::iOS);
     p.end();
 
