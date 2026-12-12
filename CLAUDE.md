@@ -51,6 +51,7 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - Battery is the top priority (goal ≥ 24 h). No always-on BLE: the keep-alive is removed on purpose.
   The CPU light-sleeps with the screen off; any new background feature must not block
   `idle_sleep_blocker()` without a good reason — say so explicitly if it does.
+- Enabling Notify from the shade needs slide-to-confirm; Notify default is OFF on a fresh NVS.
 - `initPMU()` powers all rails at boot; `setup()` turns off GPS, speaker, NFC and puts LoRa to sleep.
   New features power their own rail on demand and off again.
 - Wake sources in light sleep: touch (GPIO12), PMU (GPIO7), BOOT (GPIO0), NFC_INT (GPIO5, high),
