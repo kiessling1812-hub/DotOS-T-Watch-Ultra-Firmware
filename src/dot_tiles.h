@@ -1,16 +1,18 @@
 #pragma once
 //
-// dot_tiles.h - the two user-selectable data slots on the Dot watchface.
+// dot_tiles.h - the five user-selectable quick slots on the Dot watchface.
 //
-// When the watch is unplugged the idle USB dot line at y=130 carries no
-// information, so it is replaced by two tiles the wearer picks once (tap a slot
-// -> choose an indicator). The choices persist in NVS so they survive a reboot.
-// When USB is present the charge/data wave takes the row back.
+// Two slots sit on the top row (y=130): when the watch is unplugged the idle USB
+// dot line carries no information, so it is replaced by them; when USB is
+// present the charge/data wave takes that row back. Three more slots sit on the
+// bottom row between the date and the battery bar and are always shown.
+// The wearer picks each slot once (tap a slot -> choose an indicator); the
+// choices persist in NVS so they survive a reboot.
 //
-// This is the pure MODEL + persistence only (no LVGL): which indicator each of
-// the two slots holds, loaded/saved from NVS. The Dot face renders it and drives
-// the picker. Kinds are a small stable enum so the stored bytes keep meaning
-// across firmware updates - only ever append new kinds before DOT_TILE__COUNT.
+// This is the pure MODEL + persistence only (no LVGL): which indicator each
+// slot holds, loaded/saved from NVS. The Dot face renders it and drives the
+// picker. Kinds are a small stable enum so the stored bytes keep meaning across
+// firmware updates - only ever append new kinds before DOT_TILE__COUNT.
 #include <cstdint>
 
 enum DotTileKind : uint8_t {
@@ -23,19 +25,25 @@ enum DotTileKind : uint8_t {
     DOT_TILE_FIND      = 6,   // button: ring the phone (Find) with one tap
     DOT_TILE_LIGHT     = 7,  // button: turn the screen into a flashlight
     DOT_TILE_HUE       = 8,   // button: open the Hue screen (via Home HQ)
+    DOT_TILE_OTA       = 9,   // button: open Firmware OTA
+    DOT_TILE_SD_WEB    = 10,  // button: open SD over WiFi
+    DOT_TILE_HTTP      = 11,  // button: open HTTP Requests
     DOT_TILE__COUNT           // keep last
 };
 
-// Load the two saved slot choices from NVS. Call once at boot, after the
-// hardware is up and Preferences is usable. Unset slots read as DOT_TILE_NONE.
+// 0 = top-left, 1 = top-right (hidden while USB is in), 2/3/4 = bottom
+// left/centre/right (always shown). NVS keys are slot0..slot4.
+static constexpr int DOT_TILE_SLOTS = 5;
+
+// Load the saved slot choices from NVS. Call once at boot, after the hardware
+// is up and Preferences is usable. Unset slots read as DOT_TILE_NONE.
 void dot_tiles_boot_restore();
 
-// Current indicator for a slot (0 = left, 1 = right). DOT_TILE_NONE when unset
+// Current indicator for a slot (0..DOT_TILE_SLOTS-1). DOT_TILE_NONE when unset
 // or the slot index is out of range.
 DotTileKind dot_tiles_get(int slot);
 
 // Set + persist a slot's indicator. Enforces exclusivity: a non-empty indicator
-// can occupy only one slot at a time, so if the OTHER slot already holds the
-// same kind it is cleared first. Out-of-range slots and kinds are ignored /
-// coerced to NONE.
+// can occupy only one slot at a time, so any OTHER slot holding the same kind is
+// cleared first. Out-of-range slots and kinds are ignored / coerced to NONE.
 void dot_tiles_set(int slot, DotTileKind kind);

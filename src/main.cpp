@@ -39,7 +39,7 @@
 #include <Preferences.h>
 #include "detector_toggle.h" // shared detector on/off + NVS persistence (Dot badges, Tools)
 #include "health_state.h"    // wearer health metrics (mirrored from Gadgetbridge)
-#include "dot_tiles.h"       // two user-selectable data slots on the Dot face
+#include "dot_tiles.h"       // five user-selectable quick slots on the Dot face
 #include "power_mgmt.h"      // PMU charge policy + battery longevity setting
 #include "face_watch.h"      // Dot watchface customization (Tools > Face)
 #include "night_mode.h"      // Night time: quiet hours (no vibration / no notification wake)
@@ -112,6 +112,9 @@
 #include "detect_pipeline.h"
 #include "ble_detect_pipeline.h"
 #include "hue_screen.h"
+#include "ota_screen.h"          // Dot quick slot: Firmware OTA
+#include "sd_web_screen.h"       // Dot quick slot: SD over WiFi
+#include "http_requests.h"       // Dot quick slot: HTTP Requests
 // WiFi threat-detection pipeline (evil-twin + beacon-flood -> HADES-red + log).
 // ON, using PIGGYBACK activation (detect_pipeline.cpp): the pipeline attaches its
 // beacon consumer ONLY while another WiFi scan (Evil Twin / Flock / Pwn /
@@ -173,7 +176,6 @@ static void update_dot_tiles(bool usb_present);
 static const lv_font_t *dot_date_lvfont();
 void clock_screen_apply_face_custom();   // re-apply Face-watch look (fonts/accent/order)
 static void build_dot_bottom(lv_obj_t *parent);
-static void build_dot_badges(lv_obj_t *parent);
 static void build_dot_notif(lv_obj_t *parent);
 static void update_dot_status();
 static void dot_face_tick();
@@ -704,7 +706,6 @@ static void build_dot_face(lv_obj_t *screen)
     build_dot_tiles(dot_container);
     build_dot_accent_date(dot_container);
     build_dot_bottom(dot_container);
-    build_dot_badges(dot_container);
     build_dot_notif(dot_container);
 
     clock_screen_apply_face_custom();   // accent colour + date font from saved state
@@ -959,7 +960,7 @@ static void build_dot_notif(lv_obj_t *parent)
     // (easy at the bottom edge, where the panel's touch accuracy is also weakest)
     // therefore missed. So the clickable object is a larger, invisible pad
     // (86 x 74) and the visible square is a non-clickable child inside it. The
-    // pad stops at y=410, just below the detection-badge hit areas (y 366..406),
+    // pad stops at y=410, just below the bottom quick-slot hit areas (y 366..406),
     // so it cannot steal their taps.
     constexpr int PAD_X = 280, PAD_Y = 410, PAD_W = 86, PAD_H = 74;
     constexpr int SQ_X = 300, SQ_Y = 416, SQ_SIZE = 44;   // visible square, face coordinates
@@ -1207,19 +1208,28 @@ static void update_dot_usb()
     }
 }
 
-// ---- Customizable data tiles (two slots on the y=130 row) -------------------
+// ---- Customizable quick slots (2 on the y=130 row + 3 on the bottom row) ----
 //
-// When the watch is unplugged the USB dot line has nothing to show, so it is
-// replaced by two tiles the wearer picks (tap a slot -> choose an indicator;
-// long-press to re-pick). Choices persist in NVS (dot_tiles.*). One indicator is
-// a button (Meshtastic) whose tap opens the chat; the rest are read-outs mirrored
-// from the health model. Plugged back in, the charge/data wave reclaims the row.
-static lv_obj_t *dot_tile_hit[2] = { nullptr, nullptr };
-static lv_obj_t *dot_tile_tag[2] = { nullptr, nullptr };
-static lv_obj_t *dot_tile_val[2] = { nullptr, nullptr };
-static constexpr int DOT_TILE_CX[2] = { 104, 296 };   // left / right group centres
+// Top row: when the watch is unplugged the USB dot line has nothing to show, so
+// it is replaced by two slots; plugged back in, the charge/data wave reclaims
+// the row and these two step aside. Bottom row: three more slots between the
+// date and the battery bar, always shown. The wearer picks each slot (tap ->
+// choose an indicator; long-press to re-pick). Choices persist in NVS
+// (dot_tiles.*). Button kinds open an app / act on tap; the rest are read-outs
+// mirrored from the health model.
+static constexpr int DOT_TOP_SLOTS = 2;   // slots 0,1: top row, hidden while USB is in
+struct DotSlotGeom { int cx, cy, w, h; };
+static const DotSlotGeom kDotSlotGeom[DOT_TILE_SLOTS] = {
+    { 104, DOT_USB_Y, 172, 46 }, { 296, DOT_USB_Y, 172, 46 },          // top (as before)
+    {  86, 386, 118, 40 }, { 205, 386, 118, 40 }, { 324, 386, 118, 40 }, // bottom, y 366..406
+};
+static inline bool dot_slot_bottom(int s) { return s >= DOT_TOP_SLOTS; }
 
-// Kind -> short tag (shown above the value) + menu label (shown in the picker).
+static lv_obj_t *dot_tile_hit[DOT_TILE_SLOTS] = {};
+static lv_obj_t *dot_tile_tag[DOT_TILE_SLOTS] = {};
+static lv_obj_t *dot_tile_val[DOT_TILE_SLOTS] = {};
+
+// Kind -> short tag (shown with the value) + menu label (shown in the picker).
 struct DotTileDef { DotTileKind kind; const char *tag; const char *menu; };
 static const DotTileDef kDotTileDefs[] = {
     { DOT_TILE_SLEEP,     "SLEEP", "Sleep score"    },
@@ -1230,66 +1240,109 @@ static const DotTileDef kDotTileDefs[] = {
     { DOT_TILE_FIND,      "FIND",  "Find (ring phone)"},
     { DOT_TILE_LIGHT,     "LIGHT", "Flashlight"       },
     { DOT_TILE_HUE,       "HUE",   "Hue (HQ)" },
+    { DOT_TILE_OTA,       "OTA",   "Firmware OTA"  },
+    { DOT_TILE_SD_WEB,    "SD",    "SD over WiFi"  },
+    { DOT_TILE_HTTP,      "HTTP",  "HTTP Requests" },
 };
 static constexpr int DOT_TILE_DEF_N = sizeof(kDotTileDefs) / sizeof(kDotTileDefs[0]);
+
+static const char *dot_tile_tag_text(DotTileKind k)
+{
+    for (int i = 0; i < DOT_TILE_DEF_N; i++)
+        if (kDotTileDefs[i].kind == k) return kDotTileDefs[i].tag;
+    return "";
+}
+
+// Button tiles: tag + one symbol, always white ("live").
+struct DotTileButton { DotTileKind kind; const char *symbol; };
+static const DotTileButton kDotTileButtons[] = {
+    { DOT_TILE_MESH,   LV_SYMBOL_ENVELOPE }, { DOT_TILE_FIND,   LV_SYMBOL_BELL    },
+    { DOT_TILE_LIGHT,  LV_SYMBOL_EYE_OPEN }, { DOT_TILE_HUE,    LV_SYMBOL_POWER   },
+    { DOT_TILE_OTA,    LV_SYMBOL_UPLOAD   }, { DOT_TILE_SD_WEB, LV_SYMBOL_SD_CARD },
+    { DOT_TILE_HTTP,   LV_SYMBOL_WIFI     },
+};
 
 static void open_tile_picker(int slot);
 bool find_ring_phone();   // defined below: notify the phone to ring
 static void sys_notify(uint32_t uid, const char *title, const char *body);  // defined below
 static constexpr uint32_t SYS_UID_FIND = 0x5A5E0005;
 
+// App screen opened from a Dot slot. While it is the active screen, "back"
+// (swipe right) returns to the clock instead of the Apps menu. Forgotten as soon
+// as the clock or the Apps menu is shown (see loop()).
+static lv_obj_t *s_opened_from_slot = nullptr;
+
+bool screen_opened_from_dot_slot()
+{
+    return s_opened_from_slot && lv_screen_active() == s_opened_from_slot;
+}
+
 static void on_dot_tile_short(lv_event_t *e)
 {
     int s = (int)(intptr_t)lv_event_get_user_data(e);
-    if (s < 0 || s > 1) return;
+    if (s < 0 || s >= DOT_TILE_SLOTS) return;
     DotTileKind k = dot_tiles_get(s);
     // Button tiles act on tap; a read-out tile (or empty slot) opens the picker
     // so a plain tap can (re)choose it.
-    if (k == DOT_TILE_MESH) { meshtastic_screen_show(); return; }
     if (k == DOT_TILE_FIND) {
         bool ok = find_ring_phone();
         sys_notify(SYS_UID_FIND, "Find",
                    ok ? "Ringing your phone..." : "Phone not connected");
         return;
     }
-    if (k == DOT_TILE_LIGHT) { flashlight_screen_show(); return; }
-    if (k == DOT_TILE_HUE)   { hue_screen_show(); return; }
+    bool opened = true;
+    if      (k == DOT_TILE_MESH)   meshtastic_screen_show();
+    else if (k == DOT_TILE_LIGHT)  flashlight_screen_show();
+    else if (k == DOT_TILE_HUE)    hue_screen_show();
+    else if (k == DOT_TILE_OTA)    ota_screen_show();
+    else if (k == DOT_TILE_SD_WEB) sd_web_screen_show();
+    else if (k == DOT_TILE_HTTP)   http_requests_show();
+    else opened = false;
+    if (opened) { s_opened_from_slot = lv_screen_active(); return; }
     open_tile_picker(s);
 }
 
 static void on_dot_tile_long(lv_event_t *e)
 {
     int s = (int)(intptr_t)lv_event_get_user_data(e);
-    if (s >= 0 && s <= 1) open_tile_picker(s);   // long-press always re-picks
+    if (s >= 0 && s < DOT_TILE_SLOTS) open_tile_picker(s);   // long-press always re-picks
 }
 
-// Two slots on the idle USB line. Each is a single centred line, TITLE then
-// value left-to-right, using most of the tile width for a big, all-white
-// read-out. Montserrat (not a subset font) guarantees the digits, '/', '%' and
-// 'k' always render.
-static constexpr int DOT_TILE_W = 172;
-static constexpr int DOT_TILE_H = 46;
-
+// Top slots: a single centred line, TITLE then value left-to-right, using most
+// of the tile width for a big, all-white read-out. Bottom slots are a third of
+// the face wide, so the title sits ABOVE the value (two lines, bigger target).
+// Montserrat (not a subset font) guarantees the digits, '/', '%' and 'k' always
+// render.
 static void build_dot_tiles(lv_obj_t *parent)
 {
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < DOT_TILE_SLOTS; s++) {
+        const DotSlotGeom &g = kDotSlotGeom[s];
+        bool bottom = dot_slot_bottom(s);
+
         lv_obj_t *hit = lv_obj_create(parent);
         lv_obj_remove_style_all(hit);
-        lv_obj_set_size(hit, DOT_TILE_W, DOT_TILE_H);
-        lv_obj_set_pos(hit, DOT_TILE_CX[s] - DOT_TILE_W / 2, DOT_USB_Y - DOT_TILE_H / 2);
+        lv_obj_set_size(hit, g.w, g.h);
+        lv_obj_set_pos(hit, g.cx - g.w / 2, g.cy - g.h / 2);
         lv_obj_clear_flag(hit, LV_OBJ_FLAG_SCROLLABLE);
         lv_obj_add_flag(hit, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(hit, LV_OBJ_FLAG_HIDDEN);   // shown by update_dot_tiles when unplugged
-        // Title + value on one row, centred together (a hidden label drops out of
-        // the flex, so single-item states self-centre).
-        lv_obj_set_flex_flow(hit, LV_FLEX_FLOW_ROW);
+        if (!bottom) lv_obj_add_flag(hit, LV_OBJ_FLAG_HIDDEN);   // top: shown when unplugged
+        // Title + value centred together (a hidden label drops out of the flex,
+        // so single-item states self-centre). Bottom: stacked; the two lines are
+        // ~43 px in a 40 px tap area, so let the text draw 1-2 px past it.
+        lv_obj_set_flex_flow(hit, bottom ? LV_FLEX_FLOW_COLUMN : LV_FLEX_FLOW_ROW);
         lv_obj_set_flex_align(hit, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
-        lv_obj_set_style_pad_column(hit, 8, LV_PART_MAIN);
+        if (bottom) {
+            lv_obj_set_style_pad_row(hit, 0, LV_PART_MAIN);
+            lv_obj_add_flag(hit, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+        } else {
+            lv_obj_set_style_pad_column(hit, 8, LV_PART_MAIN);
+        }
         lv_obj_add_event_cb(hit, on_dot_tile_short, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)s);
         lv_obj_add_event_cb(hit, on_dot_tile_long,  LV_EVENT_LONG_PRESSED,  (void *)(intptr_t)s);
 
         lv_obj_t *tag = lv_label_create(hit);
-        lv_obj_set_style_text_font(tag, &lv_font_montserrat_16, LV_PART_MAIN);
+        lv_obj_set_style_text_font(tag, bottom ? &lv_font_montserrat_14 : &lv_font_montserrat_16,
+                                   LV_PART_MAIN);
         lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
         lv_obj_set_style_text_letter_space(tag, 1, LV_PART_MAIN);
         lv_label_set_text(tag, "");
@@ -1334,42 +1387,15 @@ static void dot_tile_render(int s)
         return;
     }
     lv_obj_clear_flag(tag, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
 
-    // Meshtastic button: title + envelope glyph, always "live" (white).
-    if (k == DOT_TILE_MESH) {
+    // Button tiles: title + glyph, always "live" (white).
+    for (const DotTileButton &b : kDotTileButtons) {
+        if (b.kind != k) continue;
         lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(tag, "LoRa");
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
+        lv_label_set_text(tag, dot_tile_tag_text(k));
         lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(val, LV_SYMBOL_ENVELOPE);
-        return;
-    }
-
-    // Find button: title + bell glyph. One tap rings the phone.
-    if (k == DOT_TILE_FIND) {
-        lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(tag, "FIND");
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
-        lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(val, LV_SYMBOL_BELL);
-        return;
-    }
-
-    if (k == DOT_TILE_LIGHT) {
-        lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(tag, "LIGHT");
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
-        lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(val, LV_SYMBOL_EYE_OPEN);
-        return;
-    }
-
-        if (k == DOT_TILE_HUE) {
-        lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(tag, "HUE");
-        lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
-        lv_obj_set_style_text_color(val, dot_white(), LV_PART_MAIN);
-        lv_label_set_text(val, LV_SYMBOL_POWER);
+        lv_label_set_text(val, b.symbol);
         return;
     }
 
@@ -1420,16 +1446,17 @@ static void dot_tile_render(int s)
     // reading is stale or missing (so "old data" still reads at a glance).
     lv_obj_set_style_text_color(tag, dot_white(), LV_PART_MAIN);
     lv_label_set_text(tag, tagtxt);
-    lv_obj_set_style_text_font(val, &lv_font_montserrat_24, LV_PART_MAIN);
     lv_obj_set_style_text_color(val, col, LV_PART_MAIN);
     lv_label_set_text(val, buf);
 }
 
+// Top slots step aside while USB is in (the charge/data wave owns that row);
+// bottom slots are always shown.
 static void update_dot_tiles(bool usb_present)
 {
-    for (int s = 0; s < 2; s++) {
+    for (int s = 0; s < DOT_TILE_SLOTS; s++) {
         if (!dot_tile_hit[s]) continue;
-        if (usb_present) {
+        if (usb_present && !dot_slot_bottom(s)) {
             lv_obj_add_flag(dot_tile_hit[s], LV_OBJ_FLAG_HIDDEN);
         } else {
             lv_obj_clear_flag(dot_tile_hit[s], LV_OBJ_FLAG_HIDDEN);
@@ -1438,8 +1465,17 @@ static void update_dot_tiles(bool usb_present)
     }
 }
 
+// Same USB test update_dot_usb() uses (charging or SD shared over USB).
+static bool dot_usb_present()
+{
+    return bat_charge.state() != ChargeState::Discharging || usb_sd_is_running();
+}
+
 // ---- Tile picker (tap a slot) -----------------------------------------------
 static lv_obj_t *s_tile_picker = nullptr;
+
+static const char *const kDotSlotTitle[DOT_TILE_SLOTS] = {
+    "TOP LEFT", "TOP RIGHT", "BOTTOM LEFT", "BOTTOM CENTER", "BOTTOM RIGHT" };
 
 static void close_tile_picker()
 {
@@ -1457,25 +1493,33 @@ static void on_tile_picker_choice(lv_event_t *e)
     int packed = (int)(intptr_t)lv_event_get_user_data(e);
     int slot = (packed >> 8) & 0xFF;
     DotTileKind kind = (DotTileKind)(packed & 0xFF);
+    if (slot < 0 || slot >= DOT_TILE_SLOTS) return;
     dot_tiles_set(slot, kind);
     close_tile_picker();
-    update_dot_tiles(false);   // repaint now (the picker is only reachable unplugged)
+    update_dot_tiles(dot_usb_present());   // repaint now (bottom slots work with USB in too)
+}
+
+// True when another slot (not `slot`) already holds kind k.
+static bool dot_kind_used_elsewhere(DotTileKind k, int slot)
+{
+    for (int i = 0; i < DOT_TILE_SLOTS; i++)
+        if (i != slot && dot_tiles_get(i) == k) return true;
+    return false;
 }
 
 static void open_tile_picker(int slot)
 {
-    if (s_tile_picker || slot < 0 || slot > 1) return;
+    if (s_tile_picker || slot < 0 || slot >= DOT_TILE_SLOTS) return;
 
     DotTileKind current = dot_tiles_get(slot);
-    DotTileKind other   = dot_tiles_get(slot ^ 1);
 
-    // Offer every indicator except the one the OTHER slot already holds (unless
-    // it is this slot's own current pick, so re-opening shows it selected).
+    // Offer every indicator except those OTHER slots already hold (this slot's
+    // own current pick stays, so re-opening shows it selected).
     DotTileKind rows[DOT_TILE_DEF_N];
     int nrows = 0;
     for (int i = 0; i < DOT_TILE_DEF_N; i++) {
         DotTileKind k = kDotTileDefs[i].kind;
-        if (k == other && k != current) continue;
+        if (k != current && dot_kind_used_elsewhere(k, slot)) continue;
         rows[nrows++] = k;
     }
     bool with_clear = (current != DOT_TILE_NONE);
@@ -1491,12 +1535,17 @@ static void open_tile_picker(int slot)
     lv_obj_clear_flag(s_tile_picker, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_event_cb(s_tile_picker, on_tile_picker_scrim, LV_EVENT_CLICKED, NULL);
 
-    int card_h = 12 + 30 + total * 46 + 12;
+    // The full list no longer fits the 502 px screen: cap the card and scroll it.
+    constexpr int CARD_MAX_H = 420;
+    int content_h = 12 + 30 + total * 46 + 12;
     lv_obj_t *card = lv_obj_create(s_tile_picker);
     lv_obj_remove_style_all(card);
-    lv_obj_set_size(card, 264, card_h);
+    lv_obj_set_size(card, 264, content_h < CARD_MAX_H ? content_h : CARD_MAX_H);
     lv_obj_center(card);
-    lv_obj_clear_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(card, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_scroll_dir(card, LV_DIR_VER);
+    lv_obj_set_scrollbar_mode(card, LV_SCROLLBAR_MODE_AUTO);
+    lv_obj_set_style_pad_bottom(card, 12, LV_PART_MAIN);   // last row clears the edge
     lv_obj_add_flag(card, LV_OBJ_FLAG_CLICKABLE);   // swallow taps so they don't dismiss
     lv_obj_set_style_radius(card, 22, LV_PART_MAIN);
     lv_obj_set_style_bg_color(card, dot_bg(), LV_PART_MAIN);
@@ -1509,7 +1558,7 @@ static void open_tile_picker(int slot)
     lv_obj_set_style_text_font(title, theme_text_font(16), LV_PART_MAIN);
     lv_obj_set_style_text_color(title, dot_gray(), LV_PART_MAIN);
     lv_obj_set_style_text_letter_space(title, 2, LV_PART_MAIN);
-    lv_label_set_text(title, slot == 0 ? "LEFT SLOT" : "RIGHT SLOT");
+    lv_label_set_text(title, kDotSlotTitle[slot]);
     lv_obj_align(title, LV_ALIGN_TOP_MID, 0, 12);
 
     int y = 42;
@@ -1693,128 +1742,6 @@ static void update_dot_bottom()
     if (dot_bat_pct) lv_label_set_text_fmt(dot_bat_pct, "%d", pct);   // number only, no '%'
 }
 
-// ---- Detection badges -----------------------------------------------------------
-//
-// Five always-visible badges, centred in the gap between the date and the
-// battery bar (row at y=372, enlarged from the original y=365 dotface_final.svg
-// placement), each bound to one detector through detector_toggle, the same control point the
-// Tools tiles use, so the two surfaces always agree. Three states:
-//   off      gray #5C5C5C outline + label, no count
-//   armed    white outline + label, no count (running, nothing seen yet)
-//   hit      red pill, white label, red count beside it (running and count > 0)
-// A tap toggles the detector, in every mode (Daily included, by the owner's
-// choice: unlike the Tools grid, the badges are not gated).
-struct DotBadgeSpec {
-    Detector    det;
-    const char *text;
-    int         pill_x, pill_w;   // pill rect (y=372, h=26)
-    int         count_x;          // count text left edge
-};
-static const DotBadgeSpec kDotBadges[] = {
-    { Detector::Flock,    "Flock",  40, 50,  92 },
-    { Detector::EvilTwin, "EvilT", 110, 50, 162 },
-    { Detector::AirTag,   "AirT",  180, 50, 232 },
-    { Detector::Flipper,  "Flip",  250, 50, 302 },
-    { Detector::Skimmer,  "Skim",  320, 50, 372 },
-};
-static constexpr int DOT_BADGE_N = sizeof(kDotBadges) / sizeof(kDotBadges[0]);
-
-struct DotBadge { lv_obj_t *hit, *pill, *label, *count; int shown; };
-static DotBadge dot_badges[DOT_BADGE_N];
-
-static void update_dot_badges(bool force);
-
-static void on_dot_badge_clicked(lv_event_t *e)
-{
-    int i = (int)(intptr_t)lv_event_get_user_data(e);
-    if (i < 0 || i >= DOT_BADGE_N) return;
-    Detector d = kDotBadges[i].det;
-    bool was = detector_is_running(d);
-    bool now = detector_toggle(d);
-    if (!was && !now) {
-        low_mem_show_dialog(
-            "#ff5555 RADIO BUSY#\n\n"
-            "This detector needs a radio\n"
-            "another feature is using.\n\n"
-            "Turn that off, then try again.");
-    }
-    update_dot_badges(true);
-}
-
-static void build_dot_badges(lv_obj_t *parent)
-{
-    for (int i = 0; i < DOT_BADGE_N; i++) {
-        const DotBadgeSpec &s = kDotBadges[i];
-        DotBadge &b = dot_badges[i];
-        // Invisible hit area around pill + count: a finger-sized tap target.
-        // Row dropped to y=372 (pill h=26) so it sits centred in the gap between
-        // the date (~y324) and the battery bar (~y430), and enlarged for
-        // readability (label font 10 -> 14).
-        const int hx = s.pill_x - 4, hy = 366;
-        b.hit = lv_obj_create(parent);
-        lv_obj_remove_style_all(b.hit);
-        lv_obj_set_pos(b.hit, hx, hy);
-        lv_obj_set_size(b.hit, (s.count_x + 14) - hx, 40);
-        lv_obj_clear_flag(b.hit, LV_OBJ_FLAG_SCROLLABLE);
-        lv_obj_add_flag(b.hit, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_event_cb(b.hit, on_dot_badge_clicked, LV_EVENT_CLICKED, (void *)(intptr_t)i);
-
-        b.pill = lv_obj_create(b.hit);
-        lv_obj_remove_style_all(b.pill);
-        lv_obj_set_pos(b.pill, s.pill_x - hx, 372 - hy);
-        lv_obj_set_size(b.pill, s.pill_w, 26);
-        lv_obj_set_style_radius(b.pill, 5, LV_PART_MAIN);
-        lv_obj_set_style_border_width(b.pill, 1, LV_PART_MAIN);
-        lv_obj_clear_flag(b.pill, LV_OBJ_FLAG_CLICKABLE);   // let the hit area take the tap
-
-        b.label = lv_label_create(b.pill);
-        lv_obj_set_style_text_font(b.label, &lv_font_montserrat_14, LV_PART_MAIN);
-        lv_label_set_text(b.label, s.text);
-        lv_obj_center(b.label);
-
-        b.count = lv_label_create(b.hit);
-        lv_obj_set_style_text_font(b.count, &lv_font_montserrat_14, LV_PART_MAIN);
-        lv_obj_set_style_text_color(b.count, dot_red(), LV_PART_MAIN);
-        lv_label_set_text(b.count, "");
-        lv_obj_set_pos(b.count, s.count_x - hx, 376 - hy);
-        lv_obj_add_flag(b.count, LV_OBJ_FLAG_HIDDEN);
-
-        b.shown = -1;
-    }
-}
-
-// Restyle each badge only when its state or count changed (1 Hz, or forced
-// right after a tap so the badge answers immediately).
-static void update_dot_badges(bool force)
-{
-    for (int i = 0; i < DOT_BADGE_N; i++) {
-        DotBadge &b = dot_badges[i];
-        if (!b.hit) continue;
-        Detector d   = kDotBadges[i].det;
-        bool     on  = detector_is_running(d);
-        int      cnt = on ? detector_count(d) : 0;
-        // 0 off, 1 armed, 2+ hit (encodes the count so a new hit repaints).
-        int state = !on ? 0 : (cnt > 0 ? 2 + (cnt > 999 ? 999 : cnt) : 1);
-        if (!force && state == b.shown) continue;
-        b.shown = state;
-
-        if (state >= 2) {
-            lv_obj_set_style_bg_color(b.pill, dot_red(), LV_PART_MAIN);
-            lv_obj_set_style_bg_opa(b.pill, LV_OPA_COVER, LV_PART_MAIN);
-            lv_obj_set_style_border_color(b.pill, dot_red(), LV_PART_MAIN);
-            lv_obj_set_style_text_color(b.label, dot_white(), LV_PART_MAIN);
-            lv_label_set_text_fmt(b.count, "%d", cnt);
-            lv_obj_clear_flag(b.count, LV_OBJ_FLAG_HIDDEN);
-        } else {
-            lv_color_t c = on ? dot_white() : dot_gray();
-            lv_obj_set_style_bg_opa(b.pill, LV_OPA_TRANSP, LV_PART_MAIN);
-            lv_obj_set_style_border_color(b.pill, c, LV_PART_MAIN);
-            lv_obj_set_style_text_color(b.label, c, LV_PART_MAIN);
-            lv_obj_add_flag(b.count, LV_OBJ_FLAG_HIDDEN);
-        }
-    }
-}
-
 // Per-second Dot-face refresh hook, called from the 1 Hz status block. No-op
 // unless the Dot face is the active one (and parks the USB wave otherwise so it
 // never animates off screen). Grows as Dot components land.
@@ -1829,7 +1756,6 @@ static void dot_face_tick()
     update_dot_status();
     update_dot_usb();
     update_dot_bottom();
-    update_dot_badges(false);
     update_dot_accent();   // step-progress fill on the accent rail
 }
 
@@ -4455,7 +4381,7 @@ void setup()
     settings_apply_persisted_late();
     night_mode_boot_restore();   // saved Night time window (re-silences the motor if inside it)
     boot_guard_stage("face-restore");
-    dot_tiles_boot_restore();   // restore the two Dot-face data slot choices
+    dot_tiles_boot_restore();   // restore the Dot-face quick slot choices
     face_watch_boot_restore();  // restore Dot-face fonts / accent / date order
     clock_screen_apply_face_custom();   // re-apply the restored look to the built face
     boot_guard_stage("power-config");
@@ -4875,7 +4801,10 @@ static void nav_gesture_cb(lv_event_t *e)
     lv_dir_t dir = lv_indev_get_gesture_dir(lv_event_get_indev(e));
     if (dir == LV_DIR_TOP)        apps_screen_show();
     else if (dir == LV_DIR_LEFT)  clock_screen_show();
-    else if (dir == LV_DIR_RIGHT) apps_screen_show();   // screens with no "back" of their own
+    else if (dir == LV_DIR_RIGHT) {                     // screens with no "back" of their own
+        if (screen_opened_from_dot_slot()) clock_screen_show();   // opened from a Dot slot
+        else                               apps_screen_show();
+    }
 }
 
 static lv_obj_t *s_nav_attached[80];
@@ -4997,6 +4926,8 @@ void loop()
     instance.loop(); // required for power button and PMU event dispatch
     find_pump();      // act on a pending phone->watch "find" request (LVGL thread)
     nav_attach_active_screen();   // ensure the active app screen obeys UP/LEFT nav
+    if (lv_screen_active() == clock_screen || apps_screen_is_active())
+        s_opened_from_slot = nullptr;   // back home / in the menu: forget the slot origin
 
 #ifdef SCREENSHOT_AUTO
     // Fire once, ~6 s after boot, so the UI and SD mount have settled.
