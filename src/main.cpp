@@ -2981,7 +2981,8 @@ static void dim_reset_activity()
     }
 }
 
-// BOOT short press on the clock: put the panel fully off right now. It goes
+// Put the panel fully off right now. Called by a BOOT short press on the clock
+// and by flip-to-off (on_flip_gyro, a flick away and back). It goes
 // into the same state the battery saver uses (wake blocker, LVGL refresh paused,
 // 80 MHz, light sleep), so any normal wake source brings it back: a tap, a BOOT
 // press, raising the wrist, or an NFC tag. s_is_dimmed is set too, so the dim
@@ -3291,6 +3292,20 @@ static float     s_motion_last_mag        = 0.0f;
 // fuses its own samples internally and only fires its interrupt when a
 // sample is ready.
 #define MOTION_SAMPLE_RATE_HZ   10.0f
+// Flip-to-off on the clock face: a fast flick AWAY from you around the gyro X
+// axis (gx positive) followed straight away by the turn back (gx negative).
+// Flip Rec recordings: away 133-148 deg in 160-240 ms, peak 750-1270 dps,
+// return starts 20-190 ms later; |gy|,|gz| stay under 100 dps.
+#define GYRO_SAMPLE_RATE_HZ  50.0f
+#define GYRO_DPS_PER_LSB     0.0610352f  // 2000 dps / 32768 (GYRO_CORRECTED)
+#define FLIP_START_DPS       100.0f      // |gx| above this starts a lobe
+#define FLIP_END_DPS         60.0f       // |gx| below this ends it
+#define FLIP_OTHER_MAX_DPS   300.0f      // max |gy|,|gz| during the away lobe
+#define FLIP_GAP_MS          400         // opposite-lobe guard and return window
+#define FLIP_RETURN_FRAC     0.6f        // return angle needed, x away threshold
+#define FLIP_LOG_DEG         60.0f       // lobes past this are logged / count as "opposite"
+#define FLIP_WAKE_MUTE_MS    1500        // motion wake muted after a flip
+#define FLIP_DEBUG           1           // 1 = one [flip] line per lobe
 // Threshold in g for "this counts as motion", set by Settings > Motion
 // sensitivity (1 = needs a big, deliberate movement ... 5 = reacts to small
 // ones). Stationary sample-to-sample noise is well under 0.05 g. The old fixed
@@ -3298,6 +3313,12 @@ static float     s_motion_last_mag        = 0.0f;
 // default is level 2.
 static const float kMotionDeltaG[5] = { 0.70f, 0.55f, 0.40f, 0.30f, 0.20f };
 static float s_motion_delta_g = kMotionDeltaG[1];   // level 2
+// Flip-to-off per Motion sensitivity level: away-lobe angle and peak rate.
+static const float kFlipAngleDeg[5] = { 125.0f, 115.0f, 105.0f, 95.0f, 90.0f };
+static const float kFlipPeakDps[5]  = { 700.0f, 600.0f, 500.0f, 450.0f, 400.0f };
+static float s_flip_angle_deg = kFlipAngleDeg[1];   // level 2
+static float s_flip_peak_dps  = kFlipPeakDps[1];
+static int   s_motion_level   = 2;                  // for the Flip Rec header
 
 // Shared accelerometer access. The BHI260's ACCEL_PASSTHROUGH is a single
 // virtual sensor, so motion-wake and any screen that also wants raw accel (the
@@ -3308,11 +3329,203 @@ static int   s_accel_hold  = 0;
 static float s_accel_x = 0.0f, s_accel_y = 0.0f, s_accel_z = 0.0f;
 static bool  s_accel_have  = false;
 
+// Shared gyro stream (GYRO_CORRECTED, 50 Hz), ref-counted like the accel one:
+// flip-to-off holds it on the lit clock face, Flip Rec while it records.
+static int      s_gyro_hold    = 0;
+static bool     s_gyro_started = false;
+static bool     s_flip_hold    = false;   // flip's own clock_gyro_hold() is active
+
+// Flip-to-off detector state (see on_flip_gyro). Times are BHI timestamps in ms.
+static bool     s_g_have_ts    = false;
+static uint64_t s_g_last_ts    = 0;       // last sample, BHI ticks (1/64000 s)
+static int8_t   s_lobe_sign    = 0;       // 0 = no lobe, +1 away, -1 back
+static float    s_lobe_deg     = 0.0f;    // signed angle so far
+static float    s_lobe_peak    = 0.0f;    // peak |gx|
+static float    s_lobe_other   = 0.0f;    // peak max(|gy|,|gz|)
+static uint32_t s_lobe_start   = 0;
+static bool     s_lobe_return  = false;   // this negative lobe is the return
+static bool     s_lobe_done    = false;   // return lobe already decided
+static bool     s_neg_seen     = false;   // a negative lobe > FLIP_LOG_DEG ended...
+static uint32_t s_neg_end      = 0;       // ...at this time
+static bool     s_flip_armed   = false;   // valid away lobe, waiting for the return
+static uint32_t s_armed_ms     = 0;       // end of that away lobe
+static uint32_t s_flip_mute_until = 0;    // millis(): motion wake muted until then
+
 void clock_screen_set_motion_sensitivity(int level)
 {
     if (level < 1) level = 1;
     if (level > 5) level = 5;
     s_motion_delta_g = kMotionDeltaG[level - 1];
+    s_flip_angle_deg = kFlipAngleDeg[level - 1];
+    s_flip_peak_dps  = kFlipPeakDps[level - 1];
+    s_motion_level   = level;
+}
+
+// Current flip-to-off parameters, for the Flip Rec CSV header.
+void flip_params_get(int *level, float *angle_deg, float *peak_dps)
+{
+    if (level)     *level     = s_motion_level;
+    if (angle_deg) *angle_deg = s_flip_angle_deg;
+    if (peak_dps)  *peak_dps  = s_flip_peak_dps;
+}
+
+static void flip_reset()
+{
+    s_g_have_ts  = false;
+    s_lobe_sign  = 0;
+    s_neg_seen   = false;
+    s_flip_armed = false;
+}
+
+// Why a flip may not fire right now (nullptr = it may).
+static const char *flip_gate()
+{
+    if (s_display_off)                       return "screen_off";
+    if (lv_screen_active() != clock_screen)  return "not_clock";
+    if (s_keep_awake)                        return "keep_awake";
+    if (notify_popup_is_showing())           return "popup";
+    return nullptr;
+}
+
+static void flip_log(const char *outcome)
+{
+#if FLIP_DEBUG
+    Serial.printf("[flip] lobe sign=%c deg=%.0f peak=%.0f other=%.0f -> %s\n",
+                  s_lobe_sign > 0 ? '+' : '-', fabsf(s_lobe_deg),
+                  s_lobe_peak, s_lobe_other, outcome);
+#else
+    (void)outcome;
+#endif
+}
+
+// A lobe just ended at t (ms): decide what it was.
+static void flip_lobe_end(uint32_t t)
+{
+    float deg = fabsf(s_lobe_deg);
+    bool  logit = deg > FLIP_LOG_DEG;
+    if (s_lobe_sign > 0) {
+        const char *why = nullptr;
+        if (s_neg_seen && s_lobe_start - s_neg_end <= FLIP_GAP_MS) why = "after_opposite";
+        else if (deg < s_flip_angle_deg)                           why = "small_angle";
+        else if (s_lobe_peak < s_flip_peak_dps)                    why = "low_peak";
+        else if (s_lobe_other >= FLIP_OTHER_MAX_DPS)               why = "other_axis";
+        if (why) {
+            if (logit) { char b[32]; snprintf(b, sizeof(b), "reject(%s)", why); flip_log(b); }
+        } else {
+            s_flip_armed = true;
+            s_armed_ms   = t;
+            flip_log("armed");
+        }
+    } else {
+        if (s_lobe_return && !s_lobe_done) {
+            if (logit) flip_log("reject(no_return)");   // back turn too short
+        } else if (!s_lobe_return && logit) {
+            flip_log("idle");                           // plain turn towards you
+        }
+        if (deg > FLIP_LOG_DEG) { s_neg_seen = true; s_neg_end = t; }
+    }
+    s_lobe_sign = 0;
+}
+
+// Every GYRO_CORRECTED sample (SensorLib callback, run from instance.loop() on
+// the main task, so LVGL calls are safe here).
+static void on_flip_gyro(uint8_t, uint8_t *data, uint32_t size, uint64_t *ts, void *)
+{
+    if (size < 6 || !ts) return;
+    float gx = (int16_t)(data[0] | (data[1] << 8)) * GYRO_DPS_PER_LSB;
+    float gy = (int16_t)(data[2] | (data[3] << 8)) * GYRO_DPS_PER_LSB;
+    float gz = (int16_t)(data[4] | (data[5] << 8)) * GYRO_DPS_PER_LSB;
+    uint64_t now_ts = *ts;
+    uint32_t t = (uint32_t)(now_ts / 64);           // ms
+
+    float dt = 1.0f / GYRO_SAMPLE_RATE_HZ;
+    if (s_g_have_ts) {
+        dt = (float)(now_ts - s_g_last_ts) / 64000.0f;
+        if (dt <= 0.0f || dt > 0.1f) {               // gap: start over
+            s_lobe_sign = 0; s_flip_armed = false; s_neg_seen = false;
+            dt = 1.0f / GYRO_SAMPLE_RATE_HZ;
+        }
+    }
+    s_g_have_ts = true;
+    s_g_last_ts = now_ts;
+
+    // Armed but the return never started in time.
+    if (s_flip_armed && s_lobe_sign == 0 && t - s_armed_ms > FLIP_GAP_MS) {
+#if FLIP_DEBUG
+        Serial.println("[flip] reject(no_return)");
+#endif
+        s_flip_armed = false;
+    }
+
+    if (s_lobe_sign == 0) {
+        int8_t sign = gx > FLIP_START_DPS ? 1 : (gx < -FLIP_START_DPS ? -1 : 0);
+        if (sign == 0) return;
+        s_lobe_sign  = sign;
+        s_lobe_deg   = 0.0f;
+        s_lobe_peak  = 0.0f;
+        s_lobe_other = 0.0f;
+        s_lobe_start = t;
+        s_lobe_done  = false;
+        s_lobe_return = (sign < 0 && s_flip_armed);
+        if (sign > 0 && s_flip_armed) {               // away again instead of back
+#if FLIP_DEBUG
+            Serial.println("[flip] reject(no_return)");
+#endif
+        }
+        s_flip_armed = false;
+    }
+
+    s_lobe_deg += gx * dt;
+    if (fabsf(gx) > s_lobe_peak) s_lobe_peak = fabsf(gx);
+    float other = fabsf(gy) > fabsf(gz) ? fabsf(gy) : fabsf(gz);
+    if (other > s_lobe_other) s_lobe_other = other;
+
+    if (s_lobe_return && !s_lobe_done &&
+        -s_lobe_deg >= FLIP_RETURN_FRAC * s_flip_angle_deg) {
+        s_lobe_done = true;
+        const char *why = flip_gate();
+        char b[48];
+        if (why) {
+            snprintf(b, sizeof(b), "return(deg=%.0f) -> reject(%s)", -s_lobe_deg, why);
+            flip_log(b);
+        } else {
+            snprintf(b, sizeof(b), "return(deg=%.0f) -> OFF", -s_lobe_deg);
+            flip_log(b);
+            s_flip_mute_until = millis() + FLIP_WAKE_MUTE_MS;
+            display_off_now();
+        }
+    }
+
+    bool ended = s_lobe_sign > 0 ? gx < FLIP_END_DPS : gx > -FLIP_END_DPS;
+    if (ended) flip_lobe_end(t);
+}
+
+static void clock_gyro_sync()
+{
+    bool want = s_gyro_hold > 0;
+    if (want && !s_gyro_started) {
+        instance.sensor.onResultEvent(SensorBHI260AP::GYRO_CORRECTED, on_flip_gyro);
+        if (instance.sensor.configure(SensorBHI260AP::GYRO_CORRECTED, GYRO_SAMPLE_RATE_HZ, 0)) {
+            s_gyro_started = true;
+            flip_reset();
+        } else {
+            instance.sensor.removeResultEvent(SensorBHI260AP::GYRO_CORRECTED, on_flip_gyro);
+            Serial.println("[flip] GYRO_CORRECTED not available");
+        }
+    } else if (!want && s_gyro_started) {
+        instance.sensor.configure(SensorBHI260AP::GYRO_CORRECTED, 0, 0);
+        instance.sensor.removeResultEvent(SensorBHI260AP::GYRO_CORRECTED, on_flip_gyro);
+        s_gyro_started = false;
+    }
+}
+
+// Ref-counted request to keep the shared gyro stream running. Balance every
+// hold(true) with hold(false). Other users add their own result callback.
+void clock_gyro_hold(bool on)
+{
+    if (on) s_gyro_hold++;
+    else if (s_gyro_hold > 0) s_gyro_hold--;
+    clock_gyro_sync();
 }
 
 // Bring the accel stream up or down to match what's needed now: motion-wake on,
@@ -3346,6 +3559,17 @@ void clock_accel_hold(bool on)
     accel_stream_sync();
 }
 
+// Flip-to-off needs the gyro stream, but only while the clock face is shown and
+// the panel is on: with the screen off (or another screen up) the gyro is off.
+// One flag keeps hold/unhold balanced. Called from loop(), never the callback.
+static void flip_hold_sync()
+{
+    bool want = lv_screen_active() == clock_screen && !s_display_off;
+    if (want == s_flip_hold) return;
+    s_flip_hold = want;
+    clock_gyro_hold(want);
+}
+
 // Latest raw accelerometer sample (sensor units; ~1 g magnitude at rest). Returns
 // false until the first sample has arrived. Caller usually holds the stream.
 bool clock_accel_get(float *x, float *y, float *z)
@@ -3371,9 +3595,9 @@ static void motion_wake_poll()
     // or not motion-wake itself is on — the stream may be up only for a hold.
     s_accel_x = x; s_accel_y = y; s_accel_z = z; s_accel_have = true;
 
-    if (!s_motion_wake_enabled) return;   // stream held for the accel API only
-
     float mag = sqrtf(x * x + y * y + z * z);
+
+    if (!s_motion_wake_enabled) return;   // stream held for the accel API only
 
     // First sample after enable — no prior baseline, just seed and return.
     if (s_motion_last_mag == 0.0f) {
@@ -3383,7 +3607,7 @@ static void motion_wake_poll()
 
     float delta = fabsf(mag - s_motion_last_mag);
     s_motion_last_mag = mag;
-    if (delta >= s_motion_delta_g) {
+    if (delta >= s_motion_delta_g && (int32_t)(millis() - s_flip_mute_until) >= 0) {
         dim_reset_activity();
     }
 }
@@ -4956,7 +5180,8 @@ void loop()
             "Turn them back on in Apps.");
     }
 
-    motion_wake_poll();   // accel-driven wake; no-op when toggle is off
+    flip_hold_sync();     // gyro stream for flip-to-off on the lit clock face
+    motion_wake_poll();   // accel-driven wake
     nfc_bg_tick();        // hands-free NFC tag watch (clock face / panel off)
     ans::service_gpx_rx(); // flush a BLE-received GPX route to /gpx (no-op if none)
     timezone_bg_tick();   // apply background WiFi NTP/geolocation results

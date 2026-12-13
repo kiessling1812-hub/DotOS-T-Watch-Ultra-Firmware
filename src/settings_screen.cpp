@@ -1060,7 +1060,9 @@ void settings_screen_create()
     // ---- Display-power rows ----------------------------------------------------
     //
     // Motion sensitivity: how big a wrist movement "Motion brightens screen"
-    // needs, 1 (big, deliberate) to 5 (small). Default 2.
+    // needs, 1 (big, deliberate) to 5 (small). Default 2. Also sets the flick
+    // that switches the screen off on the clock face (flip-to-off: flick angle
+    // 125..90 deg, peak 700..400 dps from level 1 to 5).
     lv_obj_t *sens_row = lv_obj_create(settings_screen);
     lv_obj_set_size(sens_row, 380, 40);
     lv_obj_set_style_bg_opa(sens_row, LV_OPA_TRANSP, LV_PART_MAIN);
