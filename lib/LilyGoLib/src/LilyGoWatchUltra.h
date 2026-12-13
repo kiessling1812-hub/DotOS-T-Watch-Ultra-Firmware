@@ -470,7 +470,7 @@ public:
 
     // Light sleep: an IRQ edge that arrives while the chip sleeps is lost, so
     // re-raise the event bits for touch / PMU lines that are still held low.
-    void resumeIrqsAfterSleep(bool pollSensor = false);
+    void resumeIrqsAfterSleep(bool pollSensor = false, bool pollTouch = false);
 
     /**
      * @brief Set haptic effects.

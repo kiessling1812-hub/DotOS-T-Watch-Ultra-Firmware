@@ -2265,6 +2265,8 @@ static void update_wardriver_indicator()
 // exact start and end points, which a plain LV_EVENT_GESTURE does not expose.
 static int32_t s_press_x = -1, s_press_y = -1;
 static bool    s_press_on_slider = false;   // press landed on a slider: it owns the drag
+static bool    s_press_while_asleep = false;   // press began with the panel off/dimmed
+bool clock_screen_is_dimmed_or_off();          // defined below
 static constexpr int32_t TOP_EDGE_PX  = 60;   // a pull must start this close to the top
 static constexpr int32_t PULL_MIN_PX  = 70;   // and travel at least this far down
 
@@ -2286,6 +2288,9 @@ static void on_touch_pressed(lv_event_t *e)
     // out of Settings mid-adjustment.
     lv_obj_t *act = lv_indev_get_active_obj();
     s_press_on_slider = act && lv_obj_check_type(act, &lv_slider_class);
+    // These indev events bypass the wake blocker and the dim gate, so a sleeve
+    // wipe on a dark screen would wake it AND open the shade. Remember it here.
+    s_press_while_asleep = clock_screen_is_dimmed_or_off();
 }
 
 static void on_touch_released(lv_event_t *e)
@@ -2296,7 +2301,10 @@ static void on_touch_released(lv_event_t *e)
     int32_t x0 = s_press_x, y0 = s_press_y;
     s_press_x = s_press_y = -1;
     s_press_on_slider = false;
+    bool asleep = s_press_while_asleep;
+    s_press_while_asleep = false;
     if (!from_top || on_slider) return;   // a slider drag is never the pull-down shade
+    if (asleep) return;                   // a wake touch never opens the shade
 
     lv_point_t p;
     lv_indev_get_point(indev, &p);
@@ -2700,7 +2708,89 @@ static void drop_wake_blocker()
     if (s_wake_blocker) { lv_obj_delete_async(s_wake_blocker); s_wake_blocker = nullptr; }
 }
 
-static void on_wake_blocker_up(lv_event_t *) { drop_wake_blocker(); }
+// ---- Double tap to wake (panel off) ----------------------------------------
+// While the panel is off the wake blocker counts taps: a single tap (pocket,
+// sleeve) does nothing, a double tap wakes. Tune the feel here.
+static constexpr uint32_t DTAP_MAX_PRESS_MS = 300;  // a tap is shorter than this
+static constexpr uint32_t DTAP_GAP_MS       = 500;  // 2nd tap must start within this
+static constexpr int32_t  DTAP_MAX_MOVE_PX  = 30;   // a tap moves less than this
+static constexpr int32_t  DTAP_NEAR_PX      = 90;   // 2nd tap lands this close to the 1st
+
+static void dim_reset_activity();   // forward: the double tap wakes through it
+
+static bool       s_dtap_down     = false;   // finger down on the blocker
+static uint32_t   s_dtap_down_ms  = 0;
+static lv_point_t s_dtap_down_pt  = {0, 0};
+static bool       s_dtap_pending  = false;   // one tap done, waiting for the 2nd
+static uint32_t   s_dtap_up_ms    = 0;
+static lv_point_t s_dtap_first_pt = {0, 0};
+static uint32_t   s_touch_seen_ms = 0;       // last time a finger was seen (any screen state)
+
+static void dtap_reset() { s_dtap_down = false; s_dtap_pending = false; }
+
+static bool dtap_near(const lv_point_t &a, const lv_point_t &b, int32_t r)
+{
+    int32_t dx = a.x - b.x, dy = a.y - b.y;
+    return dx * dx + dy * dy <= r * r;
+}
+
+// True while a 2nd tap may still come (idle_sleep_blocker keeps the CPU up).
+static bool dtap_waiting()
+{
+    return s_dtap_pending && millis() - s_dtap_up_ms <= DTAP_GAP_MS;
+}
+
+static void on_wake_blocker_pressed(lv_event_t *)
+{
+    s_touch_seen_ms = millis();
+    if (!s_display_off) return;
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_active(), &p);
+    uint32_t now = millis();
+    Serial.printf("[dtap] press t=%lu at %d,%d\n", (unsigned long)now, (int)p.x, (int)p.y);
+    if (dtap_waiting() && dtap_near(p, s_dtap_first_pt, DTAP_NEAR_PX)) {
+        Serial.printf("[dtap] 2nd tap gap=%lu ms\n", (unsigned long)(now - s_dtap_up_ms));
+        dtap_reset();
+        Serial.println("[dtap] wake");
+        dim_reset_activity();   // blocker stays until this finger lifts
+        return;
+    }
+    if (s_dtap_pending)
+        Serial.printf("[dtap] 2nd tap rejected gap=%lu ms\n", (unsigned long)(now - s_dtap_up_ms));
+    s_dtap_pending = false;     // too late / too far: this may be a new 1st tap
+    s_dtap_down    = true;
+    s_dtap_down_ms = now;
+    s_dtap_down_pt = p;
+}
+
+static void on_wake_blocker_released(lv_event_t *)
+{
+    s_touch_seen_ms = millis();
+    if (!s_display_off) { dtap_reset(); drop_wake_blocker(); return; }
+    if (!s_dtap_down) return;
+    s_dtap_down = false;
+    lv_point_t p;
+    lv_indev_get_point(lv_indev_active(), &p);
+    uint32_t now = millis();
+    uint32_t dur = now - s_dtap_down_ms;
+    int32_t  dx  = p.x - s_dtap_down_pt.x, dy = p.y - s_dtap_down_pt.y;
+    bool     tap = dur <= DTAP_MAX_PRESS_MS && dtap_near(p, s_dtap_down_pt, DTAP_MAX_MOVE_PX);
+    Serial.printf("[dtap] release dur=%lu ms move=%d px tap=%s\n",
+        (unsigned long)dur, (int)sqrtf((float)(dx * dx + dy * dy)), tap ? "yes" : "no");
+    if (tap) {
+        s_dtap_pending  = true;            // valid 1st tap
+        s_dtap_up_ms    = now;
+        s_dtap_first_pt = s_dtap_down_pt;
+    } else {
+        s_dtap_pending = false;            // hold or swipe
+    }
+}
+
+static void on_wake_blocker_lost(lv_event_t *)
+{
+    dtap_reset();
+    if (!s_display_off) drop_wake_blocker();
+}
 
 static void hide_dim_gate();   // defined below; the off-state uses the wake blocker instead
 
@@ -2708,14 +2798,16 @@ static void display_off()
 {
     if (s_display_off) return;
     s_display_off = true;
-    hide_dim_gate();   // the full-off state wakes on any tap via the wake blocker
+    hide_dim_gate();   // the full-off state wakes on a double tap via the wake blocker
+    dtap_reset();
     s_wake_blocker = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(s_wake_blocker);
     lv_obj_set_size(s_wake_blocker, LV_PCT(100), LV_PCT(100));
     lv_obj_add_flag(s_wake_blocker, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_clear_flag(s_wake_blocker, LV_OBJ_FLAG_GESTURE_BUBBLE);
-    lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_up, LV_EVENT_RELEASED, NULL);
-    lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_up, LV_EVENT_PRESS_LOST, NULL);
+    lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_pressed,  LV_EVENT_PRESSED,    NULL);
+    lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_released, LV_EVENT_RELEASED,   NULL);
+    lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_lost,     LV_EVENT_PRESS_LOST, NULL);
     lv_timer_pause(lv_display_get_refr_timer(lv_display_get_default()));
     instance.sleepDisplay();
     // Nothing renders now: stretch a background BLE scan to ~15% duty and drop
@@ -4839,6 +4931,8 @@ static const char *idle_sleep_blocker()
     if (instance.pmu.isEnableDLDO1() && !nfc_bg_is_waiting()) return "nfc";
     if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
     if (alarm_is_ringing())            return "alarm";
+    if (touch_is_down() || dtap_waiting() ||
+        millis() - s_touch_seen_ms < 700) return "touch";   // measure taps awake
     //if (s_motion_accel_started)        return "motion";
     return nullptr;
 }
@@ -4886,7 +4980,8 @@ static void idle_light_sleep(uint32_t max_ms)
         gpio_set_intr_type((gpio_num_t)SENSOR_INT, GPIO_INTR_POSEDGE);  // lib: attachInterrupt(RISING)
         gpio_intr_enable((gpio_num_t)SENSOR_INT);
     }
-    instance.resumeIrqsAfterSleep(motion);          // touch / PMU / sensor edges missed while asleep
+    const bool gpio_wake = esp_sleep_get_wakeup_cause() == ESP_SLEEP_WAKEUP_GPIO;
+    instance.resumeIrqsAfterSleep(motion, gpio_wake);   // touch / PMU / sensor edges missed while asleep
 }
 
 // For Settings > System Info.
@@ -5045,11 +5140,14 @@ void loop()
             if (lv_indev_get_type(indev) == LV_INDEV_TYPE_POINTER) {
                 lv_indev_state_t state = lv_indev_get_state(indev);
                 if (state == LV_INDEV_STATE_PRESSED) {
+                    s_touch_seen_ms = millis();   // keeps idle light sleep off (see idle_sleep_blocker)
                     // While dimmed-but-on, the swipe-to-wake gate owns the touch:
                     // a stray tap must not wake or click through. The gate wakes
                     // on a swipe up (and buttons wake directly). The fully-off
-                    // saver still wakes on any tap, so it is not gated here.
-                    if (s_is_dimmed && !s_display_off) {
+                    // saver wakes on a double tap (wake blocker), not on a press.
+                    if (s_display_off) {
+                        // panel off: the wake blocker counts taps (double tap wakes)
+                    } else if (s_is_dimmed) {
                         // gated - do nothing; on_dim_gate_* handles hint + wake
                     } else {
                         dim_reset_activity();
