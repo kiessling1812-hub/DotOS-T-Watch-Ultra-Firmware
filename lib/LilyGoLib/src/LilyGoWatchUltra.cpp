@@ -1020,11 +1020,14 @@ void LilyGoUltra::wakeupDisplay()
     LilyGoDispQSPI::wakeup();
 }
 
-void LilyGoUltra::resumeIrqsAfterSleep(bool pollSensor)
+void LilyGoUltra::resumeIrqsAfterSleep(bool pollSensor, bool pollTouch)
 {
     EventBits_t bits = 0;
     if (digitalRead(PMU_INT) == LOW) bits |= HW_IRQ_POWER;
-    if (digitalRead(TP_INT)  == LOW) bits |= HW_IRQ_TOUCHPAD;
+    // CST92xx pulses TP_INT instead of holding it low, so after a GPIO wake the
+    // line may already be high again. pollTouch: read the panel anyway;
+    // getPoint() clears the bit itself when nothing is touched.
+    if (pollTouch || digitalRead(TP_INT) == LOW) bits |= HW_IRQ_TOUCHPAD;
     // BHI260 IRQ is active HIGH; while the motion stream runs, always drain the
     // FIFO after a wake so a sample edge lost during sleep can't stall it.
     if (pollSensor || digitalRead(SENSOR_INT) == HIGH) bits |= HW_IRQ_SENSOR;
