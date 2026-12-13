@@ -9,6 +9,8 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
   roughly but is not a C++ expert: explain *what* changed and *why* in a few plain sentences.
 - Plans are often worked out in a separate browser chat and pasted here as a task.
   Implement the pasted plan; if it contradicts the current code, stop and say so before editing.
+- **Every code edit needs the user's approval first.** Show each edit (file + snippet/diff) with a
+  short comment in Russian on what it does; apply only the edits the user approves.
 - Work on a feature branch. One logical change at a time; after it builds, tell the user what to test.
 - UI names must be understandable to non-technical users (e.g. "HTTP Requests", not "Shortcuts").
 - Before replacing a whole function, re-read the current version in the file — never rewrite from memory
