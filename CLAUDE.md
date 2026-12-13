@@ -41,7 +41,7 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - `hue_screen.{h,cpp}`: Hue rooms/lights via Home HQ.
 - `nfc_screen.{h,cpp}`: NFC screen + background wake-up mode (`nfc_bg_*`), sends `POST {hq}/nfc/{UID}`.
 - `ota_screen.{h,cpp}`: ArduinoOTA screen.
-- `apps_screen.cpp` (app list), `dot_tiles.cpp` (Dot-face tiles), `settings_screen.cpp` (System Info),
+- `apps_screen.cpp` (app list), `dot_tiles.cpp` (Dot-face quick slots: 5, NVS `slot0..slot4`), `settings_screen.cpp` (System Info),
   `drain_stats.h` (battery drain tracker), `boot_guard.cpp`, `boot_prefs.cpp`.
 - `lib/LilyGoLib` — board library (we patched it: `resumeIrqsAfterSleep()`). `lib/NFC-RFAL-fork`, `lib/ST25R3916-fork`.
 - Partitions: `boards/partitions_argus_16mb.csv`.
@@ -59,6 +59,10 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - Wake sources in light sleep: touch (GPIO12), PMU (GPIO7), BOOT (GPIO0), NFC_INT (GPIO5, high),
   SENSOR_INT (GPIO8, high). Edges during sleep are lost — re-check pin levels after wake.
 - New Dot-face button tiles in `on_dot_tile_short` go **before** `open_tile_picker(s)`.
+  Dot face has 5 quick slots: 0/1 top (hidden while USB is in), 2/3/4 bottom (always shown).
+  New kinds are appended before `DOT_TILE__COUNT` (stored in NVS - never renumber).
+  An app opened from a slot returns to the clock on swipe right via `screen_opened_from_dot_slot()`;
+  an app with its own swipe handler must check it too (see `meshtastic_screen.cpp`).
 - Facewatch and Dot-face tiles live only in NVS; `boot_guard` wipes NVS after 3 failed boots.
 - Secrets (Wi-Fi, tokens, OTA password) never go into the repo — SD `config.txt` or env vars only.
 - VS Code red squiggles can be stale IntelliSense — trust the PlatformIO build.
