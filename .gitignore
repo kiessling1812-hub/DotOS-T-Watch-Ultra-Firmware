@@ -7,6 +7,7 @@ test/build/
 .claude/
 __pycache__/
 *.pyc
+FlipRec/
 
 # Session handoff prompt - scratch working file, not part of the repo
 argusprompt.txt
