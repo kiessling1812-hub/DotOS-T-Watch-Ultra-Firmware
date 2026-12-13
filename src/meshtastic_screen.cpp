@@ -11,6 +11,7 @@
 
 // Defined in main.cpp
 void clock_screen_show();
+bool screen_opened_from_dot_slot();   // main.cpp: active screen was opened from a Dot slot
 void main_loop_request_lvgl_priority(int cycles);
 
 static lv_obj_t *mesh_screen;
@@ -43,9 +44,12 @@ static void on_gesture(lv_event_t *e)
     // Chain from the watch face: face -> Wardriver -> Meshtastic -> Nodes.
     // Swipe RIGHT steps back (to the Wardriver, or straight home in Daily where
     // the Wardriver is gated); swipe LEFT moves on to Nodes.
+    // Opened from a Dot-face slot: RIGHT goes straight home in every mode.
     if (dir == LV_DIR_RIGHT) {
-        if (argus_mode_current() == ArgusMode::Daily) clock_screen_show();
-        else                                          wardriver_screen_show();
+        if (argus_mode_current() == ArgusMode::Daily || screen_opened_from_dot_slot())
+            clock_screen_show();
+        else
+            wardriver_screen_show();
     } else if (dir == LV_DIR_LEFT) {
         nodes_screen_show();
     }
