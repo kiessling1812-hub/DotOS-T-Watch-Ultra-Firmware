@@ -43,6 +43,8 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - `ota_screen.{h,cpp}`: ArduinoOTA screen.
 - `apps_screen.cpp` (app list), `dot_tiles.cpp` (Dot-face quick slots: 5, NVS `slot0..slot4`), `settings_screen.cpp` (System Info),
   `drain_stats.h` (battery drain tracker), `boot_guard.cpp`, `boot_prefs.cpp`.
+- `flip_rec_screen.{h,cpp}`: Flip Rec app, labelled accel/gyro samples to `/FlipRec/*.csv` on SD
+  (for tuning flip-to-off; the folder is git-ignored).
 - `lib/LilyGoLib` — board library (we patched it: `resumeIrqsAfterSleep()`). `lib/NFC-RFAL-fork`, `lib/ST25R3916-fork`.
 - Partitions: `boards/partitions_argus_16mb.csv`.
 
@@ -63,6 +65,12 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
   New kinds are appended before `DOT_TILE__COUNT` (stored in NVS - never renumber).
   An app opened from a slot returns to the clock on swipe right via `screen_opened_from_dot_slot()`;
   an app with its own swipe handler must check it too (see `meshtastic_screen.cpp`).
+- BHI260 streams are shared and ref-counted: `clock_accel_hold()` (ACCEL_PASSTHROUGH, motion wake)
+  and `clock_gyro_hold()` (GYRO_CORRECTED 50 Hz). Never configure/disable them from a screen —
+  hold, and add your own `onResultEvent` callback for every sample.
+- Flip-to-off (`on_flip_gyro` in `main.cpp`): gyro-X flick away (+) and back (−) on the lit clock face.
+  Angle/peak come from Motion sensitivity (`kFlipAngleDeg`, `kFlipPeakDps`). The gyro is held
+  only on the lit clock face, so it is off while asleep. `FLIP_DEBUG` logs one `[flip]` line per lobe.
 - Facewatch and Dot-face tiles live only in NVS; `boot_guard` wipes NVS after 3 failed boots.
 - Secrets (Wi-Fi, tokens, OTA password) never go into the repo — SD `config.txt` or env vars only.
 - VS Code red squiggles can be stale IntelliSense — trust the PlatformIO build.
