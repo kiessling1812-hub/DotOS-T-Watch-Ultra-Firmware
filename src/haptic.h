@@ -46,5 +46,11 @@ void haptic_set_night(bool on);
 // natural dismiss point to restore at.
 void haptic_alert_soft();
 
+// "Tag read": two strong pulses, stronger than any Buzz effect.
+// Ignores the intensity percent, but stays silent at 0% and in Night time.
+// Non-blocking: the haptic chip plays the sequence. Main loop only (I2C).
+void haptic_tag_read();
+void haptic_tick();   // every loop(): back to the normal library afterwards
+
 // The default when nothing is stored yet (about half the stock strength).
 constexpr uint8_t HAPTIC_DEFAULT_PCT = 50;

@@ -5,6 +5,8 @@
 // Skipped while the speaker is busy (alarm/timer chime, music) and during
 // Night mode. Loudness follows the music player's volume setting.
 
-enum class Sfx { Granted, Denied };
+enum class Sfx { Tag, Granted, Denied };   // Tag = NFC tag was read
 
 void sfx_play(Sfx s);
+void sfx_tick();      // every loop(): switches the amp off after a sound
+bool sfx_is_busy();   // a sound is playing: no light sleep until it ends

@@ -8,6 +8,8 @@
 #include "usb_sd.h"
 #include "hq_config.h"
 #include "http_requests.h"
+#include "haptic.h"
+#include "sfx.h"
 // Defined in main.cpp
 void clock_screen_show();
 
@@ -392,12 +394,11 @@ static bool     s_quick          = false;   // quick scan session in progress
 static uint32_t s_quick_start_ms = 0;
 static const uint32_t QUICK_TIMEOUT_MS = 10000;
 
-// Double buzz: "tag read". Same pattern as the BOOT knock confirmation.
-static void quick_buzz()
+// "Tag read": strong double buzz + its own sound. Neither blocks the loop.
+static void tag_feedback()
 {
-    instance.vibrator();
-    delay(150);
-    instance.vibrator();
+    haptic_tag_read();
+    sfx_play(Sfx::Tag);
 }
 
 // End of every quick scan: stop discovery and cut NFC power, whatever the
@@ -414,14 +415,33 @@ static void quick_power_off()
     Serial.println("[nfc-quick] NFC off");
 }
 
+// The SD card shares its SPI bus with the NFC chip that was just powered off:
+// give it a moment, and retry before giving up.
+static bool load_hq_config(HqConfig *c)
+{
+    for (int i = 1; i <= 3; i++) {
+        delay(150);
+        if (hq_config_load(c)) return true;
+        Serial.printf("[nfc] config.txt read failed, try %d, heap %u\n",
+                      i, (unsigned)ESP.getFreeHeap());
+    }
+    return false;
+}
+
 // Hand the UID to the HTTP Requests runner: same WiFi + animation + verdict.
 static void quick_send_to_hq()
 {
     HqConfig c;
     char path[40], url[160], name[32];
     snprintf(path, sizeof path, "/nfc/%s", s_last_uid);
-    if (!hq_config_load(&c) || !hq_config_url(&c, path, url, sizeof url)) {
-        lv_label_set_text(data_label, "No 'hq = ...' in\n/HttpRequests/config.txt");
+    bool loaded = load_hq_config(&c);
+    if (!loaded || !hq_config_url(&c, path, url, sizeof url)) {
+        nfc_screen_show();                 // from the clock face the text was invisible
+        s_from_clock = true;
+        lv_label_set_text(data_label, loaded
+            ? "Not sent: no 'hq = ...' in\n/HttpRequests/config.txt"
+            : "Not sent: can't read\n/HttpRequests/config.txt");
+        sfx_play(Sfx::Denied);
         return;                            // stay here, BOOT goes back
     }
     snprintf(name, sizeof name, "NFC %s", s_last_uid);
@@ -497,13 +517,14 @@ void nfc_screen_worker()
             s_read_state = NFC_IDLE;
             Serial.printf("[nfc-quick] tag read %s after %lu ms\n",
                           s_last_uid, (unsigned long)(millis() - s_quick_start_ms));
-            quick_buzz();
+            tag_feedback();
             quick_power_off();
             if (s_last_uid[0]) quick_send_to_hq();
             else Serial.println("[nfc-quick] empty UID, not sent");
             return;
         }
 
+        tag_feedback();
         NFCReader.rfalNfcDeactivate(true);
         NFCReader.rfalNfcaPollerSleep();
         s_read_state = NFC_IDLE;
@@ -617,7 +638,7 @@ bool nfc_bg_worker()
         s_bg_reads++;
         s_bg_last_read_ms = millis();
     nfc_bg_disarm();                          // power off before Wi-Fi comes up
-    quick_buzz();
+    tag_feedback();
     return s_last_uid[0] != '\0';
 }
 

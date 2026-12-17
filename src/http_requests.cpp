@@ -29,6 +29,7 @@
 // Defined in main.cpp
 void clock_screen_show();
 void ui_keep_awake(bool on);
+void clock_screen_show_and_sleep();
 
 // ---- config ----------------------------------------------------------------
 static const char    *RQ_FILE        = "/HttpRequests/requests.txt";
@@ -198,13 +199,16 @@ static void fx_close()
 }
 
 // Overlay finished: close it, and leave to the clock if we were launched
-// from outside (NFC) and the user is still here.
-static void fx_done()
+// from outside (NFC) and the user is still here. If nobody touched the verdict
+// the screen goes off too; a tap closes it early and leaves the clock on.
+static void fx_done(bool tapped)
 {
     fx_close();
     if (s_return_clock) {
         s_return_clock = false;
-        if (http_requests_is_active()) clock_screen_show();
+        if (!http_requests_is_active()) return;
+        if (tapped) clock_screen_show();
+        else        clock_screen_show_and_sleep();
     }
 }
 
@@ -264,12 +268,12 @@ static void on_fx(lv_timer_t *)
         if (s_blink == 0) s_hold = FX_HOLD_FRAMES;
         return;
     }
-    if (s_hold > 0 && --s_hold == 0) fx_done();
+    if (s_hold > 0 && --s_hold == 0) fx_done(false);
 }
 
 static void on_fx_click(lv_event_t *)
 {
-    if (s_state == RQ_IDLE) fx_done();   // tap closes the verdict early
+    if (s_state == RQ_IDLE) fx_done(true);   // tap closes the verdict early
 }
 
 // ---- file --------------------------------------------------------------------
