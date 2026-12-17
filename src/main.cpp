@@ -42,6 +42,7 @@
 #include "dot_tiles.h"       // five user-selectable quick slots on the Dot face
 #include "power_mgmt.h"      // PMU charge policy + battery longevity setting
 #include "face_watch.h"      // Dot watchface customization (Tools > Face)
+#include "sfx.h"             // sfx_is_busy(): no light sleep while a sound plays
 #include "night_mode.h"      // Night time: quiet hours (no vibration / no notification wake)
 #include "boot_guard.h"      // detects a boot that never finished -> safe mode
 #include "mem_stats.h"       // internal-RAM readout on the serial console
@@ -5047,6 +5048,16 @@ static void nav_attach_active_screen()
     }
 }
 
+// After an NFC tag run: back to the clock and panel off. Stays on if an alarm or
+// a notification is on screen.
+void clock_screen_show_and_sleep()
+{
+    clock_screen_show();
+    if (alarm_is_ringing() || notify_popup_is_showing()) return;
+    display_off_now();
+    s_flip_mute_until = millis() + 1500;   // the hand leaving the tag must not wake it
+}
+
 // ---- Hands-free NFC: tag watch in ST25R3916 wake-up mode --------------------
 // Armed while the clock face is shown or the panel is off; disarmed inside any
 // other app so it never fights the NFC / Wi-Fi / radio screens. A tag read
@@ -5084,6 +5095,7 @@ static const char *idle_sleep_blocker()
     if (instance.pmu.isEnableDLDO1() && !nfc_bg_is_waiting()) return "nfc";
     if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
     if (alarm_is_ringing())            return "alarm";
+    if (sfx_is_busy())                 return "sound";   // ~2 s at most: sleep would cut it
     if (touch_is_down() || dtap_waiting() ||
         millis() - s_touch_seen_ms < 700) return "touch";   // measure taps awake
     //if (s_motion_accel_started)        return "motion";
@@ -5182,6 +5194,8 @@ void loop()
 
     flip_hold_sync();     // gyro stream for flip-to-off on the lit clock face
     motion_wake_poll();   // accel-driven wake
+    sfx_tick();           // amp off after a sound
+    haptic_tick();        // normal buzz library back after the tag buzz
     nfc_bg_tick();        // hands-free NFC tag watch (clock face / panel off)
     ans::service_gpx_rx(); // flush a BLE-received GPX route to /gpx (no-op if none)
     timezone_bg_tick();   // apply background WiFi NTP/geolocation results

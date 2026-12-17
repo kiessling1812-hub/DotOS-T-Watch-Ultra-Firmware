@@ -25,6 +25,10 @@ uint8_t effect_for(uint8_t pct)
     return 47;                   // Buzz 1 - 100%
 }
 
+// Set while the stronger library is loaded for the "tag read" buzz.
+bool     s_tag_lib = false;
+uint32_t s_tag_ms  = 0;
+
 void apply() { instance.setHapticEffects(s_night ? 0 : effect_for(s_pct)); }
 
 }  // namespace
@@ -62,6 +66,30 @@ void haptic_set_night(bool on)
 {
     s_night = on;
     apply();
+}
+
+// The DRV2605 plays the whole sequence by itself. All I2C stays on the main loop:
+// Wire reads are not safe from two tasks, and a mixed-up read once switched the
+// display, haptic and SD rails off.
+void haptic_tag_read()
+{
+    if (s_night || s_pct == 0 || s_tag_lib) return;
+    if (!(instance.getDeviceProbe() & HW_DRV_ONLINE)) return;
+    instance.drv.selectLibrary(2);           // tuned for 3 V motors (1 = 1.3 V, weaker)
+    instance.drv.setWaveform(0, 14);         // Strong Buzz 100%
+    instance.drv.setWaveform(1, 0x80 | 12);  // 120 ms pause: two clear pulses
+    instance.drv.setWaveform(2, 14);
+    instance.drv.setWaveform(3, 0);          // end
+    instance.drv.run();
+    s_tag_lib = true;
+    s_tag_ms  = millis();
+}
+
+void haptic_tick()
+{
+    if (!s_tag_lib || millis() - s_tag_ms < 1500) return;
+    instance.drv.selectLibrary(1);           // everything else feels as before
+    s_tag_lib = false;
 }
 
 void haptic_alert_soft()
