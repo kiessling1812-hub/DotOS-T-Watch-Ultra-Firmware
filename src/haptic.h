@@ -50,6 +50,10 @@ void haptic_alert_soft();
 // Ignores the intensity percent, but stays silent at 0% and in Night time.
 // Non-blocking: the haptic chip plays the sequence. Main loop only (I2C).
 void haptic_tag_read();
+// "Timer is up": two long full-strength alerts (~1.7 s). Works in Night time too
+// (the user set the timer); silent only at 0%. Main loop only (I2C).
+void haptic_timer_buzz();
+void haptic_stop();   // cut a running strong buzz (timer dismissed)
 void haptic_tick();   // every loop(): back to the normal library afterwards
 
 // The default when nothing is stored yet (about half the stock strength).

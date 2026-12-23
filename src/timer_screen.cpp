@@ -1,11 +1,14 @@
 #include "timer_screen.h"
 #include "theme.h"
 #include "alarm.h"     // alarm_play_chime_loop / alarm_stop_chime_loop
+#include "haptic.h"    // haptic_timer_buzz / haptic_stop
 #include <LilyGoLib.h>
 #include <stdio.h>
 
 // Defined elsewhere.
 void time_screen_show();
+void ui_keep_awake(bool on);   // main.cpp: wakes the panel and holds it on
+void ui_display_off();         // main.cpp: panel off, current screen kept
 
 // ---- State machine --------------------------------------------------------
 // Three modes plus an expired-overlay state. The setting UI (rollers +
@@ -25,6 +28,11 @@ static uint32_t s_total_ms              = 60 * 1000;   // default 1 min
 static uint32_t s_target_remaining_ms   = 0;
 static uint32_t s_started_at_ms         = 0;
 static uint32_t s_last_expired_buzz_ms  = 0;
+static uint32_t s_expired_at_ms         = 0;
+static bool     s_expired_quiet         = false;   // rang too long, gone silent
+
+static const uint32_t EXPIRED_BUZZ_MS  = 2500;           // one buzz pattern is ~1.7 s
+static const uint32_t EXPIRED_QUIET_MS = 5 * 60 * 1000;  // as the alarm: save the battery
 
 // ---- Widgets --------------------------------------------------------------
 
@@ -259,6 +267,8 @@ static void on_dismiss(lv_event_t *)
     // Silence the chime first so the I2S task winds down before LVGL tears
     // the screen apart and reloads the idle panel.
     alarm_stop_chime_loop();
+    haptic_stop();
+    ui_keep_awake(false);
     s_target_remaining_ms = 0;
     apply_state(TS_IDLE);
 }
@@ -282,6 +292,16 @@ static void on_gesture(lv_event_t *e)
     if (dir == LV_DIR_RIGHT) time_screen_show();
 }
 
+// Setting panel: the rollers move their label by hand, so LVGL does not see a
+// scroll and turns a drag into a swipe (up = Apps menu). Only sideways swipes may
+// leave this panel; they go on to the screen's own handlers.
+static void on_idle_gesture(lv_event_t *e)
+{
+    lv_dir_t dir = lv_indev_get_gesture_dir(lv_event_get_indev(e));
+    if (dir == LV_DIR_LEFT || dir == LV_DIR_RIGHT)
+        lv_obj_send_event(timer_screen, LV_EVENT_GESTURE, lv_event_get_param(e));
+}
+
 // Periodic tick — drives the running countdown and the expired pulse.
 static void on_tick(lv_timer_t *)
 {
@@ -299,18 +319,26 @@ static void on_tick(lv_timer_t *)
             // user explicitly wants the timer to be as loud and as urgent
             // as the morning alarm, regardless of what they've set the
             // alarm volume to. The chime keeps looping until DISMISS.
+            ui_keep_awake(true);         // panel on, even if it was off
             alarm_play_chime_loop(100);
-            instance.vibrator();
-            s_last_expired_buzz_ms = millis();
+            haptic_timer_buzz();
+            s_expired_at_ms        = millis();
+            s_last_expired_buzz_ms = s_expired_at_ms;
+            s_expired_quiet        = false;
         } else {
             update_running_ui();
         }
-    } else if (s_state == TS_EXPIRED) {
-        // Pulse the haptic every 1.5 s until DISMISS — same cadence the
-        // alarm uses for the ringing screen.
-        if (millis() - s_last_expired_buzz_ms >= 1500) {
+    } else if (s_state == TS_EXPIRED && !s_expired_quiet) {
+        if (millis() - s_expired_at_ms >= EXPIRED_QUIET_MS) {
+            // Nobody came: go silent and dark. TIME'S UP is still there on wake.
+            s_expired_quiet = true;
+            alarm_stop_chime_loop();
+            haptic_stop();
+            ui_keep_awake(false);
+            ui_display_off();
+        } else if (millis() - s_last_expired_buzz_ms >= EXPIRED_BUZZ_MS) {
             s_last_expired_buzz_ms = millis();
-            instance.vibrator();
+            haptic_timer_buzz();
         }
     }
 }
@@ -380,6 +408,8 @@ static void style_roller(lv_obj_t *r)
     lv_obj_set_style_border_width(r, 1, LV_PART_MAIN);
     lv_obj_set_style_bg_color(r, lv_color_make(0x00, 0x55, 0x33), LV_PART_SELECTED);
     lv_obj_set_style_text_color(r, lv_color_white(), LV_PART_SELECTED);
+    lv_obj_clear_flag(r, LV_OBJ_FLAG_GESTURE_BUBBLE);   // a drag here is never a swipe
+    lv_obj_set_ext_click_area(r, 7);                    // no dead gaps between rollers
 }
 
 // ---- Idle panel -----------------------------------------------------------
@@ -398,6 +428,8 @@ static void build_idle_panel()
     lv_obj_set_style_border_width(idle_panel, 0, LV_PART_MAIN);
     lv_obj_set_style_pad_all(idle_panel, 0, LV_PART_MAIN);
     lv_obj_clear_flag(idle_panel, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(idle_panel, LV_OBJ_FLAG_GESTURE_BUBBLE);   // see on_idle_gesture
+    lv_obj_add_event_cb(idle_panel, on_idle_gesture, LV_EVENT_GESTURE, NULL);
 
     // Roller options. Each is built once into a static buffer — lv_roller
     // copies the string at set_options time, so the buffer can be reused

@@ -53,6 +53,7 @@ void     alarm_set_snooze_minutes(int minutes);
 // Calling start while the chime is already running is a no-op.
 void     alarm_play_chime_loop(uint8_t volume_override);
 void     alarm_stop_chime_loop();
+void     alarm_chime_tick();   // every loop(): switches the amp off after a chime
 
 // True while the chime (alarm ring, timer expiry, or a borrowed chime) is
 // actively driving the shared I2S output. Any other module that also wants

@@ -25,9 +25,25 @@ uint8_t effect_for(uint8_t pct)
     return 47;                   // Buzz 1 - 100%
 }
 
-// Set while the stronger library is loaded for the "tag read" buzz.
-bool     s_tag_lib = false;
-uint32_t s_tag_ms  = 0;
+// Set while the stronger library is loaded for a "tag read" / "timer" buzz.
+bool     s_strong_lib = false;
+uint32_t s_strong_ms  = 0;      // when it started
+uint32_t s_strong_len = 0;      // when the normal library may come back
+
+// Two pulses of one ROM effect with a pause. The DRV2605 plays it by itself.
+void play_strong(uint8_t effect, uint8_t pause_10ms, uint32_t len_ms)
+{
+    if (!(instance.getDeviceProbe() & HW_DRV_ONLINE)) return;
+    instance.drv.selectLibrary(2);           // tuned for 3 V motors (1 = 1.3 V, weaker)
+    instance.drv.setWaveform(0, effect);
+    instance.drv.setWaveform(1, 0x80 | pause_10ms);
+    instance.drv.setWaveform(2, effect);
+    instance.drv.setWaveform(3, 0);          // end
+    instance.drv.run();
+    s_strong_lib = true;
+    s_strong_ms  = millis();
+    s_strong_len = len_ms;
+}
 
 void apply() { instance.setHapticEffects(s_night ? 0 : effect_for(s_pct)); }
 
@@ -68,28 +84,34 @@ void haptic_set_night(bool on)
     apply();
 }
 
-// The DRV2605 plays the whole sequence by itself. All I2C stays on the main loop:
+// The DRV2605 plays the whole sequence by itself (play_strong). All I2C stays on the main loop:
 // Wire reads are not safe from two tasks, and a mixed-up read once switched the
 // display, haptic and SD rails off.
 void haptic_tag_read()
 {
-    if (s_night || s_pct == 0 || s_tag_lib) return;
-    if (!(instance.getDeviceProbe() & HW_DRV_ONLINE)) return;
-    instance.drv.selectLibrary(2);           // tuned for 3 V motors (1 = 1.3 V, weaker)
-    instance.drv.setWaveform(0, 14);         // Strong Buzz 100%
-    instance.drv.setWaveform(1, 0x80 | 12);  // 120 ms pause: two clear pulses
-    instance.drv.setWaveform(2, 14);
-    instance.drv.setWaveform(3, 0);          // end
-    instance.drv.run();
-    s_tag_lib = true;
-    s_tag_ms  = millis();
+    if (s_night || s_pct == 0 || s_strong_lib) return;
+    play_strong(14, 12, 1500);               // Strong Buzz 100%, 120 ms pause
+}
+
+void haptic_timer_buzz()
+{
+    if (s_pct == 0) return;
+    play_strong(15, 15, 2200);               // 750 ms Alert 100%, 150 ms pause
+}
+
+void haptic_stop()
+{
+    if (!s_strong_lib) return;
+    instance.drv.stop();
+    instance.drv.selectLibrary(1);
+    s_strong_lib = false;
 }
 
 void haptic_tick()
 {
-    if (!s_tag_lib || millis() - s_tag_ms < 1500) return;
+    if (!s_strong_lib || millis() - s_strong_ms < s_strong_len) return;
     instance.drv.selectLibrary(1);           // everything else feels as before
-    s_tag_lib = false;
+    s_strong_lib = false;
 }
 
 void haptic_alert_soft()
