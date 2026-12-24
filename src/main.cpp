@@ -5097,7 +5097,7 @@ static const char *idle_sleep_blocker()
     if (gps_screen_is_powered())       return "gps";
     if (instance.pmu.isEnableDLDO1() && !nfc_bg_is_waiting()) return "nfc";
     if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
-    if (alarm_is_ringing())            return "alarm";
+    if (alarm_is_ringing() && !alarm_is_quiet()) return "alarm";   // unattended: sleep after auto-quiet
     if (alarm_chime_is_active())       return "chime";   // timer / Find: sleep would mute it
     if (sfx_is_busy())                 return "sound";   // ~2 s at most: sleep would cut it
     if (touch_is_down() || dtap_waiting() ||

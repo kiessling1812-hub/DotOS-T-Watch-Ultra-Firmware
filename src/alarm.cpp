@@ -14,6 +14,8 @@
 void clock_screen_get_local_time(struct tm *out);
 // Defined in alarm_screen.cpp — swaps to the full-screen ringing overlay.
 void alarm_screen_show_ringing();
+void ui_keep_awake(bool on);   // main.cpp
+void ui_display_off();         // main.cpp
 
 #define ALARM_PATH               "/Settings/alarm.txt"
 // Bumped each time the on-disk schema changes meaningfully. alarm_init()
@@ -60,6 +62,7 @@ static uint8_t  s_volume            = 100;
 static int      s_snooze_minutes    = 5;
 
 static bool     s_ringing           = false;
+static bool     s_quiet             = false;   // auto-quiet reached: silent, panel off, sleep allowed
 static int      s_last_trigger_yday = -1;
 static uint32_t s_ring_start_ms     = 0;
 static uint32_t s_last_vibrate_ms   = 0;
@@ -390,11 +393,14 @@ void alarm_stop_chime_loop()
 
 bool alarm_chime_is_active() { return s_chime_active; }
 
+bool alarm_is_quiet() { return s_quiet; }
+
 // ---- ring trigger ----------------------------------------------------------
 
 static void start_ringing()
 {
     s_ringing         = true;
+    s_quiet           = false;
     s_ring_start_ms   = millis();
     s_last_vibrate_ms = 0;
     if (s_vibrate) {
@@ -442,10 +448,14 @@ void alarm_tick()
                 s_last_vibrate_ms = now_ms;
                 instance.vibrator();
             }
-        } else {
-            // Auto-quiet: stop the chime as well so the speaker doesn't keep
-            // looping for an unattended alarm.
+        } else if (!s_quiet) {
+            // Auto-quiet, once: stop the chime so the speaker doesn't keep
+            // looping for an unattended alarm, switch the panel off and let
+            // the CPU sleep. The ringing screen stays until DISMISS.
+            s_quiet = true;
             stop_chime();
+            ui_keep_awake(false);
+            ui_display_off();
         }
         return;
     }
