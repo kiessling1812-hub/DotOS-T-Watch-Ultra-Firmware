@@ -5,6 +5,7 @@
 // they differed. They live here now, each with a short explanation:
 //
 //   Auto turn off display  - daily power saving, opt-in.
+//   Always On display      - clock stays visible when the screen would go black.
 //   Battery longevity      - long-term cell health, opt-in.
 //   Low-battery saver      - automatic safety net below 20%, not a setting.
 //
@@ -29,6 +30,7 @@ static lv_obj_t *s_screen      = nullptr;
 static lv_obj_t *s_return      = nullptr;
 static lv_obj_t *s_status_lbl  = nullptr;   // "Battery 82%  -  Charging"
 static lv_obj_t *s_autooff_sw  = nullptr;
+static lv_obj_t *s_aod_sw      = nullptr;
 static lv_obj_t *s_longv_sw    = nullptr;
 
 // ---- handlers ---------------------------------------------------------------
@@ -43,6 +45,11 @@ static void on_gesture(lv_event_t *e)
 static void on_autooff_changed(lv_event_t *)
 {
     settings_set_auto_off_display(lv_obj_has_state(s_autooff_sw, LV_STATE_CHECKED));
+}
+
+static void on_aod_changed(lv_event_t *)
+{
+    settings_set_aod(lv_obj_has_state(s_aod_sw, LV_STATE_CHECKED));
 }
 
 static void on_longv_changed(lv_event_t *)
@@ -138,6 +145,13 @@ static void build()
         "A touch, a button press or a new notification wakes it.",
         &s_autooff_sw, on_autooff_changed, nullptr);
 
+    make_option(s_screen, "Always On display",
+        "Your choice, uses extra battery. Instead of going black, the screen keeps "
+        "showing the time and date at the Dimmed brightness. To wake it: double tap, "
+        "then slide. The BOOT button wakes it at once. Below 20% the screen still "
+        "turns fully black.",
+        &s_aod_sw, on_aod_changed, nullptr);
+
     make_option(s_screen, "Battery longevity",
         "Your choice, protects the battery over the years. Charges to 4.1 V instead "
         "of 4.2 V: roughly double the battery lifespan, for about 10% less runtime "
@@ -165,6 +179,8 @@ void battery_screen_show()
     // Reflect the live state on open.
     if (settings_get_auto_off_display()) lv_obj_add_state(s_autooff_sw, LV_STATE_CHECKED);
     else                                 lv_obj_clear_state(s_autooff_sw, LV_STATE_CHECKED);
+    if (settings_get_aod()) lv_obj_add_state(s_aod_sw, LV_STATE_CHECKED);
+    else                    lv_obj_clear_state(s_aod_sw, LV_STATE_CHECKED);
     if (power_get_longevity()) lv_obj_add_state(s_longv_sw, LV_STATE_CHECKED);
     else                       lv_obj_clear_state(s_longv_sw, LV_STATE_CHECKED);
 
