@@ -651,3 +651,11 @@ bool timer_is_running()
 {
     return s_state == TS_RUNNING;
 }
+
+bool timer_progress(uint32_t *left_ms, uint32_t *total_ms)
+{
+    if (s_state != TS_RUNNING) return false;
+    *left_ms  = current_remaining();
+    *total_ms = s_total_ms;
+    return true;
+}

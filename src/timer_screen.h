@@ -10,3 +10,7 @@ bool timer_screen_is_active();
 // for the actively-running state to match the user's mental model of
 // "the timer is running."
 bool timer_is_running();
+
+// Countdown left and the total it started from (ms), for the Always On face.
+// False unless a countdown is running (paused / idle / expired: false).
+bool timer_progress(uint32_t *left_ms, uint32_t *total_ms);
