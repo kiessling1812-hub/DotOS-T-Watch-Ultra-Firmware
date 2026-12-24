@@ -1,6 +1,7 @@
 #include "alarm.h"
 #include "usb_sd.h"
 #include "haptic.h"         // haptic_force_gentle() / haptic_reapply() - softer ring
+#include "sfx.h"            // sfx_is_busy(): who owns the amp
 #include "music_player.h"   // music_player_stop() - shared-I2S priority, see start_chime()
 #include <LilyGoLib.h>
 #include <SD.h>
@@ -13,6 +14,8 @@
 void clock_screen_get_local_time(struct tm *out);
 // Defined in alarm_screen.cpp — swaps to the full-screen ringing overlay.
 void alarm_screen_show_ringing();
+void ui_keep_awake(bool on);   // main.cpp
+void ui_display_off();         // main.cpp
 
 #define ALARM_PATH               "/Settings/alarm.txt"
 // Bumped each time the on-disk schema changes meaningfully. alarm_init()
@@ -59,6 +62,7 @@ static uint8_t  s_volume            = 100;
 static int      s_snooze_minutes    = 5;
 
 static bool     s_ringing           = false;
+static bool     s_quiet             = false;   // auto-quiet reached: silent, panel off, sleep allowed
 static int      s_last_trigger_yday = -1;
 static uint32_t s_ring_start_ms     = 0;
 static uint32_t s_last_vibrate_ms   = 0;
@@ -227,6 +231,11 @@ static TaskHandle_t  s_chime_task   = nullptr;
 // Read on every PCM chunk by chime_write_tone() so a caller can change it
 // mid-loop, same as s_volume.
 static volatile uint8_t s_chime_override_volume = 0;
+// Borrowed chime (timer, Find): loud from the first note, brighter and faster.
+static volatile bool s_chime_urgent = false;
+// Chime task has ended; alarm_chime_tick() may cut the amp. The amp rail is I2C
+// (PMU): main loop only, never from the task (see sfx.cpp).
+static volatile bool s_chime_done = false;
 // millis() when the current chime started, for the crescendo ramp.
 static volatile uint32_t s_chime_start_ms = 0;
 
@@ -234,6 +243,7 @@ static volatile uint32_t s_chime_start_ms = 0;
 // over CHIME_RAMP_MS. Read once per chunk (cheap) rather than per sample.
 static float chime_ramp_now()
 {
+    if (s_chime_urgent) return 1.0f;
     uint32_t e = millis() - s_chime_start_ms;
     if (e >= CHIME_RAMP_MS) return 1.0f;
     return CHIME_RAMP_MIN + (1.0f - CHIME_RAMP_MIN) * ((float)e / (float)CHIME_RAMP_MS);
@@ -277,7 +287,10 @@ static void chime_write_tone(uint32_t freq_hz, uint32_t duration_ms,
                     if (e < 0.0f) e = 0.0f;
                     e = 0.5f - 0.5f * cosf(pi * e);
                 }
-                buf[i] = (int16_t)(sinf(phase) * amp * e * ramp);
+                float w = sinf(phase);
+                if (s_chime_urgent)   // overtones: far more audible on the tiny speaker
+                    w = 0.65f * w + 0.25f * sinf(2.0f * phase) + 0.10f * sinf(3.0f * phase);
+                buf[i] = (int16_t)(w * amp * e * ramp);
                 phase += dphase;
                 if (phase >= two_pi) phase -= two_pi;
             }
@@ -290,12 +303,23 @@ static void chime_write_tone(uint32_t freq_hz, uint32_t duration_ms,
 
 static void chime_task(void *)
 {
-    instance.powerControl(POWER_SPEAK, true);
     vTaskDelay(pdMS_TO_TICKS(20));   // let the amp settle
     i2s_set_clk(I2S_NUM_1, CHIME_SAMPLE_RATE, I2S_BITS_PER_SAMPLE_16BIT, I2S_CHANNEL_MONO);
 
     int16_t chunk[CHIME_CHUNK_SAMPLES];
     float   phase = 0.0f;
+    while (s_chime_active && s_chime_urgent) {
+        // Timer / Find: two quick rising triplets (C6 E6 G6), short rest, repeat.
+        static const uint16_t notes[] = { 1047, 1319, 1568 };
+        for (int rep = 0; rep < 2 && s_chime_active; rep++) {
+            for (uint16_t hz : notes) {
+                chime_write_tone(hz, 150, chunk, CHIME_CHUNK_SAMPLES, &phase);
+                chime_write_tone(0,   30, chunk, CHIME_CHUNK_SAMPLES, &phase);
+            }
+            chime_write_tone(0, 120, chunk, CHIME_CHUNK_SAMPLES, &phase);
+        }
+        chime_write_tone(0, 500, chunk, CHIME_CHUNK_SAMPLES, &phase);
+    }
     while (s_chime_active) {
         // A gentle rising bell phrase (C5 - E5 - G5, a soft major arpeggio).
         // Each note is enveloped so it swells and fades rather than clicking,
@@ -314,15 +338,15 @@ static void chime_task(void *)
         chime_write_tone(0,  1150, chunk, CHIME_CHUNK_SAMPLES, &phase);  // rest, then repeat
     }
 
-    instance.powerControl(POWER_SPEAK, false);
     s_chime_task = nullptr;
+    s_chime_done = true;
     vTaskDelete(NULL);
 }
 
 static void stop_chime()
 {
-    // The task exits on its next iteration check; the amp power-off happens
-    // there too so we never disable BLDO2 while a write is still queued.
+    // The task exits on its next iteration check; alarm_chime_tick() then
+    // switches the amp off, so BLDO2 is never cut while the task still writes.
     s_chime_active = false;
 }
 
@@ -336,6 +360,8 @@ static void start_chime()
     music_player_stop();
     s_chime_start_ms = millis();   // anchor the crescendo ramp
     s_chime_active = true;
+    s_chime_done   = false;
+    instance.powerControl(POWER_SPEAK, true);
     xTaskCreatePinnedToCore(chime_task, "alarm_chime", 4096, NULL, 1,
                             &s_chime_task, 0);
 }
@@ -346,7 +372,16 @@ void alarm_play_chime_loop(uint8_t volume_override)
 {
     if (volume_override > 100) volume_override = 100;
     s_chime_override_volume = volume_override;   // 0 = use saved s_volume
+    s_chime_urgent = true;
     start_chime();
+}
+
+void alarm_chime_tick()
+{
+    if (!s_chime_done) return;
+    s_chime_done = false;
+    if (s_chime_active || sfx_is_busy() || music_player_is_playing()) return;  // amp in use
+    instance.powerControl(POWER_SPEAK, false);
 }
 
 void alarm_stop_chime_loop()
@@ -358,18 +393,21 @@ void alarm_stop_chime_loop()
 
 bool alarm_chime_is_active() { return s_chime_active; }
 
+bool alarm_is_quiet() { return s_quiet; }
+
 // ---- ring trigger ----------------------------------------------------------
 
 static void start_ringing()
 {
     s_ringing         = true;
+    s_quiet           = false;
     s_ring_start_ms   = millis();
     s_last_vibrate_ms = 0;
     if (s_vibrate) {
         haptic_force_gentle();           // soft "wake" taps for the whole ring
         instance.vibrator();             // immediate first buzz, if enabled
     }
-    if (s_audio)   start_chime();        // gentle bell loop, if enabled
+    if (s_audio) { s_chime_urgent = false; start_chime(); }   // gentle bell loop, if enabled
     alarm_screen_show_ringing();
 }
 
@@ -410,10 +448,14 @@ void alarm_tick()
                 s_last_vibrate_ms = now_ms;
                 instance.vibrator();
             }
-        } else {
-            // Auto-quiet: stop the chime as well so the speaker doesn't keep
-            // looping for an unattended alarm.
+        } else if (!s_quiet) {
+            // Auto-quiet, once: stop the chime so the speaker doesn't keep
+            // looping for an unattended alarm, switch the panel off and let
+            // the CPU sleep. The ringing screen stays until DISMISS.
+            s_quiet = true;
             stop_chime();
+            ui_keep_awake(false);
+            ui_display_off();
         }
         return;
     }

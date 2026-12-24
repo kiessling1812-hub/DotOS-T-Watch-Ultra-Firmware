@@ -3009,6 +3009,9 @@ void ui_keep_awake(bool on)
     dim_reset_activity();   // fresh timeout both on entry and on the exit back
 }
 
+// Panel off now, the current screen stays loaded (an unattended expired timer).
+void ui_display_off() { display_off_now(); }
+
 // Deliberate roller-setup screens that must not be interrupted mid-edit: the
 // alarm and timer setup both take several unhurried taps, and dimming (which
 // raises the swipe-to-wake gate and then swallows taps) or the 60 s auto-home
@@ -5094,7 +5097,8 @@ static const char *idle_sleep_blocker()
     if (gps_screen_is_powered())       return "gps";
     if (instance.pmu.isEnableDLDO1() && !nfc_bg_is_waiting()) return "nfc";
     if (lora_screen_is_powered() || lora_analyze_is_running()) return "lora";
-    if (alarm_is_ringing())            return "alarm";
+    if (alarm_is_ringing() && !alarm_is_quiet()) return "alarm";   // unattended: sleep after auto-quiet
+    if (alarm_chime_is_active())       return "chime";   // timer / Find: sleep would mute it
     if (sfx_is_busy())                 return "sound";   // ~2 s at most: sleep would cut it
     if (touch_is_down() || dtap_waiting() ||
         millis() - s_touch_seen_ms < 700) return "touch";   // measure taps awake
@@ -5195,6 +5199,7 @@ void loop()
     flip_hold_sync();     // gyro stream for flip-to-off on the lit clock face
     motion_wake_poll();   // accel-driven wake
     sfx_tick();           // amp off after a sound
+    alarm_chime_tick();   // amp off after an alarm / timer chime
     haptic_tick();        // normal buzz library back after the tag buzz
     nfc_bg_tick();        // hands-free NFC tag watch (clock face / panel off)
     ans::service_gpx_rx(); // flush a BLE-received GPX route to /gpx (no-op if none)

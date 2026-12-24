@@ -10,6 +10,7 @@ void tools_screen_show();
 void clock_screen_show();
 void clock_screen_get_local_time(struct tm *out);
 bool clock_screen_uses_12h();    // true when face is analog or digital-12h
+void ui_keep_awake(bool on);     // main.cpp: wakes the panel and holds it on
 
 // ---- settings screen widgets ----------------------------------------------
 
@@ -295,12 +296,14 @@ static void on_snooze_changed(lv_event_t *)
 static void on_dismiss(lv_event_t *)
 {
     alarm_dismiss();
+    ui_keep_awake(false);
     clock_screen_show();
 }
 
 static void on_snooze(lv_event_t *)
 {
     alarm_snooze(alarm_get_snooze_minutes());
+    ui_keep_awake(false);
     clock_screen_show();
 }
 
@@ -364,6 +367,8 @@ static void create_settings_screen()
     style_roller(hour_roller);
     lv_obj_align(hour_roller, LV_ALIGN_TOP_MID, -70, 180);
     lv_obj_add_event_cb(hour_roller, on_value_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_clear_flag(hour_roller, LV_OBJ_FLAG_GESTURE_BUBBLE);   // a drag here is never a swipe
+    lv_obj_set_ext_click_area(hour_roller, 7);                    // no dead gaps between rollers
 
     // Big colon between rollers
     colon_label = lv_label_create(settings_scr);
@@ -378,6 +383,8 @@ static void create_settings_screen()
     style_roller(minute_roller);
     lv_obj_align(minute_roller, LV_ALIGN_TOP_MID, 70, 180);
     lv_obj_add_event_cb(minute_roller, on_value_changed, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_clear_flag(minute_roller, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_set_ext_click_area(minute_roller, 7);
 
     // AM/PM segmented control (visible only in 12h mode + disabled)
     am_btn = make_button(settings_scr, "AM", 100, 44,
@@ -628,6 +635,7 @@ void alarm_screen_show_ringing()
     lv_label_set_text_fmt(snooze_btn_label, "SNOOZE %d min",
                           alarm_get_snooze_minutes());
     lv_scr_load(ring_scr);
+    ui_keep_awake(true);       // panel on, even if it was off
 }
 
 bool alarm_screen_is_active()
