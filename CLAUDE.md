@@ -24,6 +24,8 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - A change to the OTA / reboot code itself must be flashed **by cable** once.
 - Serial log: `pio device monitor -p COM7 -b 115200` (COM6 = ROM download mode).
 - Host unit tests (pure logic, no watch): `bash test/run.sh`. Add a test there for new pure logic.
+  Needs MinGW `g++` (MSYS2 under `C:\msys64`); not installed on the main PC as of 2026-12, so say so
+  when tests could not run.
 - Flash budget: app slot is 4 MB, build is ~79%. Mention it if a change adds a lot.
 
 ## Branches
@@ -33,12 +35,14 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - Show `git diff --stat` before committing; commit only when the user says it works.
 
 ## Code map (src/)
-- `main.cpp` (~5k lines): `setup()`, `loop()`, clock screen, BOOT button (`do_boot_back_action()`),
-  dimming, `idle_sleep_blocker()` / `idle_light_sleep()`, `nfc_bg_tick()`, `motion_wake_poll()`.
+- `main.cpp` (~6k lines): `setup()`, `loop()`, clock screen, BOOT button (`do_boot_back_action()`),
+  dimming, Always On face (`aod_*`), `idle_sleep_blocker()` / `idle_light_sleep()`, `nfc_bg_tick()`, `motion_wake_poll()`.
 - `hq_config.{h,cpp}`: reads `/HttpRequests/config.txt` from SD (`wifi`, `hq`, `token`, `ota`, `requests_file`).
 - `radio_link.{h,cpp}`: shared Wi-Fi session (pauses BLE → Wi-Fi → restores).
 - `http_requests.{h,cpp}`: HTTP Requests app, hacker animation, ACCESS GRANTED/DENIED.
 - `hue_screen.{h,cpp}`: Hue rooms/lights via Home HQ.
+- `weather.{h,cpp}`: hourly outdoor temperature for the Always On face (`GET {hq}/weather`), reply
+  parser in header-only `weather_reply.h` (host test `test_weather_reply.cpp`).
 - `nfc_screen.{h,cpp}`: NFC screen + background wake-up mode (`nfc_bg_*`), sends `POST {hq}/nfc/{UID}`.
 - `ota_screen.{h,cpp}`: ArduinoOTA screen.
 - `apps_screen.cpp` (app list), `dot_tiles.cpp` (Dot-face quick slots: 5, NVS `slot0..slot4`), `settings_screen.cpp` (System Info),
@@ -71,10 +75,22 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - Flip-to-off (`on_flip_gyro` in `main.cpp`): gyro-X flick away (+) and back (−) on the lit clock face.
   Angle/peak come from Motion sensitivity (`kFlipAngleDeg`, `kFlipPeakDps`). The gyro is held
   only on the lit clock face, so it is off while asleep. `FLIP_DEBUG` logs one `[flip]` line per lobe.
+- Always On (Settings > Battery, file key `aod`): replaces the fully-off panel. `s_display_off` stays
+  true underneath (light sleep, 80 MHz, LVGL refresh paused), but the panel is not slept: it holds the
+  AOD face drawn on the wake blocker, redrawn once a minute with `lv_refr_now()`. `s_aod` = the face is
+  showing. Wake: double tap shows a slider, slide to wake; BOOT, notifications, NFC, charger wake
+  directly; wrist motion does not. Below 20% battery the panel goes fully black instead.
+  Any new screen-off code must handle `s_aod` (the panel is still lit).
+- AOD face: dot time 1.15x, battery line inside the edge (length = %, rounded corners 100/90 px
+  matching the cut corners), %, temperature in small 5x7 dot digits. Battery colour: grey > 50%,
+  amber 20-50%, red < 20%, green on the charger.
+- Weather fetch runs only with AOD on, panel off/AOD, WiFi free and Notify off; uses the saved GPS
+  fix (NVS `argusloc`, shared with Auto brightness), rounded to 0.1 deg. No fix ever -> "--".
 - Facewatch and Dot-face tiles live only in NVS; `boot_guard` wipes NVS after 3 failed boots.
 - Secrets (Wi-Fi, tokens, OTA password) never go into the repo — SD `config.txt` or env vars only.
 - VS Code red squiggles can be stale IntelliSense — trust the PlatformIO build.
 
 ## Home HQ (separate private repo)
 FastAPI server on a Raspberry Pi. The watch calls: `GET /requests.txt?token=`, `GET /hue/status`,
+`GET /weather?token=&lat=&lon=` (plain-text whole degrees C, from Open-Meteo, cached 15 min),
 `POST /hue/{on,off,blink}`, `POST /nfc/{uid}?token=`. Plain-text replies are shown on the watch.

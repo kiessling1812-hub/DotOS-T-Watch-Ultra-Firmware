@@ -116,6 +116,7 @@
 #include "ota_screen.h"          // Dot quick slot: Firmware OTA
 #include "sd_web_screen.h"       // Dot quick slot: SD over WiFi
 #include "http_requests.h"       // Dot quick slot: HTTP Requests
+#include "weather.h"             // AOD face: outdoor temperature from Home HQ
 // WiFi threat-detection pipeline (evil-twin + beacon-flood -> HADES-red + log).
 // ON, using PIGGYBACK activation (detect_pipeline.cpp): the pipeline attaches its
 // beacon consumer ONLY while another WiFi scan (Evil Twin / Flock / Pwn /
@@ -2667,6 +2668,413 @@ static bool dtap_waiting()
     return s_dtap_pending && millis() - s_dtap_up_ms <= DTAP_GAP_MS;
 }
 
+// ---- Always On display ---------------------------------------------------------
+// Optional (Settings > Battery > Always On display). Where the panel would go
+// fully dark, it stays on at the Dimmed brightness and shows a minimal clock
+// (grey time + date on black). The AMOLED keeps the picture in its own memory,
+// so LVGL stays paused and the chip light-sleeps exactly as in the off state;
+// the time is redrawn once a minute. s_display_off stays true underneath, so
+// every off-state rule (light sleep, 80 MHz, NFC watch, flip gate) still applies.
+// Leaving: double tap shows a slider, sliding it wakes. BOOT, notifications,
+// NFC and the charger wake directly; wrist motion does not.
+static bool      s_aod_enabled   = false;   // the user's setting
+static bool      s_aod           = false;   // AOD face is showing now
+static bool      s_aod_slider_on = false;   // slider revealed by a double tap
+static lv_obj_t *s_aod_box       = nullptr; // time + date, nudged each minute (burn-in)
+static lv_obj_t *s_aod_time      = nullptr;
+static lv_obj_t *s_aod_date      = nullptr;
+static lv_obj_t *s_aod_slider    = nullptr;
+static lv_obj_t *s_aod_hint      = nullptr;
+static uint32_t  s_aod_slider_ms = 0;       // last slider activity
+static int       s_aod_minute    = -1;      // minute last drawn
+static constexpr uint32_t AOD_SLIDER_MS = 5000;   // slider hides after this idle
+
+// The AOD time follows the main face: the Dot face's dot matrix (scaled up)
+// when it shows dots, otherwise the largest Montserrat clock font.
+extern "C" const lv_font_t lv_font_montserrat_clock_116;
+static constexpr float AOD_DOT_SCALE = 1.15f;  // AOD digits vs the main Dot face (room for the edge line)
+static constexpr int   AOD_DOT_W = (int)(DOT_TIME_W * AOD_DOT_SCALE) + 2;   // ~356
+static constexpr int   AOD_DOT_H = (int)(DOT_TIME_H * AOD_DOT_SCALE) + 2;   // ~112
+static bool            s_aod_dots = false;      // dot-matrix digits this time
+static lv_obj_t       *s_aod_img  = nullptr;
+static uint32_t       *s_aod_buf  = nullptr;    // PSRAM, allocated once, kept
+static lv_image_dsc_t  s_aod_dsc;
+
+// Paint HH:MM as the main face's dot matrix, scaled up, in AOD grey.
+static void aod_paint_dots(int hh, int mm)
+{
+    const float S = AOD_DOT_SCALE;
+    const uint32_t grey = 0xFFB4B4B4u;   // ARGB8888
+    memset(s_aod_buf, 0, (size_t)AOD_DOT_W * AOD_DOT_H * 4u);
+    int digits[4] = { hh / 10, hh % 10, mm / 10, mm % 10 };
+    for (int d = 0; d < 4; d++)
+        for (int row = 0; row < DOT_GLYPH_ROWS; row++)
+            for (int col = 0; col < DOT_GLYPH_COLS; col++) {
+                if (!dot_glyph_lit(digits[d], col, row)) continue;
+                float cx = (DOT_DIGIT_X[d] - DOT_TIME_X + col * DOT_CELL) * S;
+                float cy = (float)(DOT_ROW_Y0 - DOT_TIME_Y + row * DOT_CELL) * S;
+                dot_plot_disc(s_aod_buf, AOD_DOT_W, AOD_DOT_H, cx, cy, DOT_R * S, grey);
+            }
+    float colx = (DOT_COLON_X - DOT_TIME_X) * S;
+    dot_plot_disc(s_aod_buf, AOD_DOT_W, AOD_DOT_H, colx,
+                  (float)(DOT_COLON_Y0 - DOT_TIME_Y) * S, DOT_COLON_R * S, grey);
+    dot_plot_disc(s_aod_buf, AOD_DOT_W, AOD_DOT_H, colx,
+                  (float)(DOT_COLON_Y1 - DOT_TIME_Y) * S, DOT_COLON_R * S, grey);
+    lv_image_set_src(s_aod_img, NULL);          // drop LVGL's cached decode
+    lv_image_set_src(s_aod_img, &s_aod_dsc);
+}
+
+// ---- AOD extras: battery edge line, small dot-matrix % and temperature -------
+static constexpr int   AOD_MINI_CELL = 6;                       // grid pitch of the small digits
+static constexpr float AOD_MINI_R    = 2.3f;                    // their dot radius
+static constexpr int   AOD_MINI_ADV  = 5 * AOD_MINI_CELL + 4;   // glyph advance
+static constexpr int   AOD_MINI_W    = 4 * AOD_MINI_ADV;        // up to 4 glyphs ("100%", "-12°")
+static constexpr int   AOD_MINI_H    = 6 * AOD_MINI_CELL + 6;
+static constexpr int   AOD_EDGE_INSET = 14;   // line centre from the panel edge: clearly inside it
+static constexpr int   AOD_EDGE_CHAMFER_TOP = 100; // top corner cut, px along each side (the watch has cut corners)
+static constexpr int   AOD_EDGE_CHAMFER_BOT = 90;  // bottom corner cut
+static constexpr float AOD_EDGE_BULGE = 0.207f; // corner arc height / cut length: 0.207 = tangent to both sides (smooth), max 0.5
+static constexpr int   AOD_EDGE_STEPS = 10;    // segments per corner arc
+static constexpr int   AOD_EDGE_W     = 4;    // line width
+static constexpr int   AOD_EDGE_MAX   = 4 * (AOD_EDGE_STEPS + 1) + 2;
+
+struct AodMini { uint32_t *buf; lv_image_dsc_t dsc; lv_obj_t *img; };
+static AodMini   s_aod_pct  = {};             // battery %, under the date
+static AodMini   s_aod_temp = {};             // outdoor temperature, on top
+static lv_obj_t *s_aod_edge       = nullptr;  // lit part = battery level
+static lv_point_precise_t s_aod_edge_all[AOD_EDGE_MAX];   // whole perimeter
+static lv_point_precise_t s_aod_edge_pts[AOD_EDGE_MAX];   // the lit part
+static int s_aod_edge_n = 0;
+
+// Extra 5x7 glyphs in the same encoding as dot_font_5x7.
+static const uint8_t kAodMinus[7]   = {  0,  0,  0, 14, 0,  0,  0 };
+static const uint8_t kAodDegree[7]  = { 14, 17, 17, 14, 0,  0,  0 };
+static const uint8_t kAodPercent[7] = { 25, 26,  2,  4, 8, 11, 19 };
+
+static const uint8_t *aod_mini_glyph(char c)
+{
+    if (c >= '0' && c <= '9') return dot_font_5x7[c - '0'];
+    if (c == '-') return kAodMinus;
+    if (c == 'o') return kAodDegree;     // 'o' stands for the degree sign
+    if (c == '%') return kAodPercent;
+    return nullptr;
+}
+
+static bool aod_mini_alloc(AodMini &m)
+{
+    if (m.buf) return true;
+    size_t bytes = (size_t)AOD_MINI_W * AOD_MINI_H * 4u;
+    m.buf = (uint32_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);   // kept, ~23 KB each
+    if (!m.buf) return false;
+    memset(&m.dsc, 0, sizeof m.dsc);
+    m.dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+    m.dsc.header.cf     = LV_COLOR_FORMAT_ARGB8888;
+    m.dsc.header.w      = AOD_MINI_W;
+    m.dsc.header.h      = AOD_MINI_H;
+    m.dsc.header.stride = AOD_MINI_W * 4;
+    m.dsc.data_size     = (uint32_t)bytes;
+    m.dsc.data          = (const uint8_t *)m.buf;
+    return true;
+}
+
+static void aod_mini_create(AodMini &m, lv_obj_t *parent)
+{
+    m.img = aod_mini_alloc(m) ? lv_image_create(parent) : nullptr;   // no PSRAM: just skip it
+}
+
+// Paint up to 4 glyphs; the image shows only the used width, so flex centres it.
+static void aod_mini_paint(AodMini &m, const char *text, uint32_t argb)
+{
+    if (!m.img) return;
+    memset(m.buf, 0, (size_t)AOD_MINI_W * AOD_MINI_H * 4u);
+    int n = 0;
+    for (const char *p = text; *p && n < 4; p++, n++) {
+        const uint8_t *g = aod_mini_glyph(*p);
+        if (!g) continue;
+        for (int row = 0; row < DOT_GLYPH_ROWS; row++)
+            for (int col = 0; col < DOT_GLYPH_COLS; col++)
+                if ((g[row] >> (4 - col)) & 1)
+                    dot_plot_disc(m.buf, AOD_MINI_W, AOD_MINI_H,
+                                  (float)(n * AOD_MINI_ADV + 3 + col * AOD_MINI_CELL),
+                                  (float)(3 + row * AOD_MINI_CELL), AOD_MINI_R, argb);
+    }
+    int w = n * AOD_MINI_ADV - 4;
+    m.dsc.header.w = w > 1 ? w : 1;      // stride stays the full buffer row
+    lv_image_set_src(m.img, NULL);       // drop LVGL's cached decode
+    lv_image_set_src(m.img, &m.dsc);
+}
+
+// Battery colour: grey > 50%, amber 20-50%, red < 20%, green on the charger.
+// Muted on purpose: the AOD runs at the Dimmed brightness, often in the dark.
+static uint32_t aod_batt_argb(int pct, bool plugged)
+{
+    if (plugged)               return 0xFF4CAF6Au;
+    if (pct >= 0 && pct < 20)  return 0xFFD9452Bu;
+    if (pct >= 0 && pct <= 50) return 0xFFD9A030u;
+    return 0xFF9A9A9Au;
+}
+
+// Append the corner arc from a to b (both ends included), bulging towards the
+// corner k by AOD_EDGE_BULGE x the straight cut's length.
+static void aod_edge_arc(int &n, lv_point_precise_t a, lv_point_precise_t b, lv_point_precise_t k)
+{
+    float dx = b.x - a.x, dy = b.y - a.y;
+    float L  = sqrtf(dx * dx + dy * dy), s = AOD_EDGE_BULGE * L;   // chord, arc height
+    float R  = (L * L / 4.0f + s * s) / (2.0f * s);                 // circle through a, b
+    float mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    float nx = k.x - mx, ny = k.y - my, nl = sqrtf(nx * nx + ny * ny);
+    nx /= nl; ny /= nl;                                             // unit, towards the corner
+    float cx = mx - nx * (R - s), cy = my - ny * (R - s);           // centre, inside the cut
+    float a0 = atan2f(a.y - cy, a.x - cx), a1 = atan2f(b.y - cy, b.x - cx);
+    float sweep = a1 - a0;                                          // the short way round
+    if (sweep >  (float)M_PI) sweep -= 2.0f * (float)M_PI;
+    if (sweep < -(float)M_PI) sweep += 2.0f * (float)M_PI;
+    for (int j = 0; j <= AOD_EDGE_STEPS; j++) {
+        float t = a0 + sweep * j / AOD_EDGE_STEPS;
+        s_aod_edge_all[n++] = { cx + R * cosf(t), cy + R * sinf(t) };
+    }
+}
+
+// The edge path once: from the top centre clockwise around the screen. Each
+// corner is an arc starting where the watch's cut corner starts.
+static void aod_edge_build_path()
+{
+    const float W = (float)lv_display_get_horizontal_resolution(NULL);
+    const float H = (float)lv_display_get_vertical_resolution(NULL);
+    const float i = AOD_EDGE_INSET, c = AOD_EDGE_CHAMFER_TOP, b = AOD_EDGE_CHAMFER_BOT;
+    int n = 0;
+    s_aod_edge_all[n++] = { W / 2, i };
+    aod_edge_arc(n, { W - i - c, i },     { W - i, i + c },     { W - i, i });       // top-right
+    aod_edge_arc(n, { W - i, H - i - b }, { W - i - b, H - i }, { W - i, H - i });   // bottom-right
+    aod_edge_arc(n, { i + b, H - i },     { i, H - i - b },     { i, H - i });       // bottom-left
+    aod_edge_arc(n, { i, i + c },         { i + c, i },         { i, i });           // top-left
+    s_aod_edge_all[n++] = { W / 2, i };
+    s_aod_edge_n = n;
+}
+
+static lv_obj_t *aod_edge_line(lv_obj_t *parent, uint32_t rgb)
+{
+    lv_obj_t *l = lv_line_create(parent);
+    lv_obj_set_pos(l, 0, 0);
+    lv_obj_set_style_line_width(l, AOD_EDGE_W, LV_PART_MAIN);
+    lv_obj_set_style_line_rounded(l, true, LV_PART_MAIN);
+    lv_obj_set_style_line_color(l, lv_color_hex(rgb), LV_PART_MAIN);
+    lv_obj_clear_flag(l, LV_OBJ_FLAG_CLICKABLE);
+    return l;
+}
+
+// Light the first pct% of the perimeter, cutting the last segment to length.
+static void aod_edge_set(int pct, uint32_t argb)
+{
+    if (!s_aod_edge) return;
+    pct = pct < 0 ? 0 : (pct > 100 ? 100 : pct);
+    float total = 0;
+    for (int k = 1; k < s_aod_edge_n; k++)
+        total += hypotf(s_aod_edge_all[k].x - s_aod_edge_all[k - 1].x,
+                        s_aod_edge_all[k].y - s_aod_edge_all[k - 1].y);
+    float want = total * pct / 100.0f, acc = 0;
+    int m = 0;
+    s_aod_edge_pts[m++] = s_aod_edge_all[0];
+    for (int k = 1; k < s_aod_edge_n && acc < want; k++) {
+        const lv_point_precise_t &p0 = s_aod_edge_all[k - 1], &p1 = s_aod_edge_all[k];
+        float seg = hypotf(p1.x - p0.x, p1.y - p0.y);
+        if (acc + seg <= want) { s_aod_edge_pts[m++] = p1; acc += seg; continue; }
+        float f = (want - acc) / seg;
+        s_aod_edge_pts[m++] = { p0.x + (p1.x - p0.x) * f, p0.y + (p1.y - p0.y) * f };
+        acc = want;
+    }
+    if (m < 2) { lv_obj_add_flag(s_aod_edge, LV_OBJ_FLAG_HIDDEN); return; }
+    lv_obj_clear_flag(s_aod_edge, LV_OBJ_FLAG_HIDDEN);
+    lv_line_set_points(s_aod_edge, s_aod_edge_pts, m);
+    lv_obj_set_style_line_color(s_aod_edge, lv_color_hex(argb & 0xFFFFFF), LV_PART_MAIN);
+}
+
+static lv_timer_t *refr_timer() { return lv_display_get_refr_timer(lv_display_get_default()); }
+
+// Redraw the time if the minute changed (or force). Pushes one frame unless the
+// slider is up (then the running refresh timer draws it anyway).
+static void aod_draw(bool force)
+{
+    if (!s_aod_time && !s_aod_img) return;
+    struct tm t;
+    instance.rtc.getDateTime(&t);   // RTC holds UTC
+    clocktime::tm_utc_to_local(&t, clock_utc_offset);
+    if (!force && t.tm_min == s_aod_minute) return;
+    s_aod_minute = t.tm_min;
+
+    char buf[24];
+    int h = t.tm_hour;
+    if (clock_12h) { h %= 12; if (h == 0) h = 12; }
+    if (s_aod_dots) {
+        aod_paint_dots(h, t.tm_min);
+    } else {
+        snprintf(buf, sizeof buf, clock_12h ? "%d:%02d" : "%02d:%02d", h, t.tm_min);
+        lv_label_set_text(s_aod_time, buf);
+    }
+    strftime(buf, sizeof buf, "%a %d %b", &t);
+    lv_label_set_text(s_aod_date, buf);
+
+    // Battery: % under the date + the edge line, coloured by level.
+    int      pct     = instance.pmu.getBatteryPercent();
+    bool     plugged = instance.pmu.isVbusIn();
+    uint32_t bc      = aod_batt_argb(pct, plugged);
+    if (pct >= 0) snprintf(buf, sizeof buf, "%d%%", pct);
+    else          snprintf(buf, sizeof buf, "--");
+    aod_mini_paint(s_aod_pct, buf, bc);
+    aod_edge_set(pct, bc);
+
+    // Temperature on top: from Home HQ, "--" when unknown or older than 3 h.
+    int32_t tc;
+    if (weather_temp_c(&tc)) snprintf(buf, sizeof buf, "%ldo", (long)tc);
+    else                     snprintf(buf, sizeof buf, "--");
+    aod_mini_paint(s_aod_temp, buf, 0xFF9A9A9Au);
+
+    // Burn-in guard: walk the block over a 5x5 grid of 8 px steps, one per minute.
+    // Smaller horizontal walk: the dot time spans most of the width, so a
+    // wider walk pushes it onto the battery line.
+    int dx = (t.tm_min % 5) * 3 - 6;
+    int dy = ((t.tm_min / 5) % 5) * 8 - 16;
+    lv_obj_align(s_aod_box, LV_ALIGN_CENTER, dx, dy - 30);
+
+    if (!s_aod_slider_on) lv_refr_now(NULL);
+}
+
+static void aod_hide_slider()
+{
+    if (!s_aod_slider_on) return;
+    s_aod_slider_on = false;
+    lv_obj_add_flag(s_aod_slider, LV_OBJ_FLAG_HIDDEN);
+    lv_refr_now(NULL);                 // paint it away, then freeze again
+    lv_timer_pause(refr_timer());
+}
+
+static void aod_show_slider()
+{
+    if (!s_aod_slider) return;
+    s_aod_slider_on = true;
+    s_aod_slider_ms = millis();
+    lv_slider_set_value(s_aod_slider, 0, LV_ANIM_OFF);
+    lv_obj_set_style_text_opa(s_aod_hint, LV_OPA_COVER, LV_PART_MAIN);
+    lv_obj_clear_flag(s_aod_slider, LV_OBJ_FLAG_HIDDEN);
+    lv_timer_resume(refr_timer());     // live drawing while the finger drags
+}
+
+static void on_aod_slider(lv_event_t *e)
+{
+    s_touch_seen_ms = millis();
+    s_aod_slider_ms = millis();
+    int v = lv_slider_get_value(s_aod_slider);
+    if (lv_event_get_code(e) != LV_EVENT_RELEASED) {
+        lv_obj_set_style_text_opa(s_aod_hint, (lv_opa_t)(255 - v * 2), LV_PART_MAIN);
+        return;
+    }
+    if (v >= 95) { dim_reset_activity(); return; }   // wake (drops the AOD face)
+    lv_slider_set_value(s_aod_slider, 0, LV_ANIM_ON);   // snap back
+    lv_obj_set_style_text_opa(s_aod_hint, LV_OPA_COVER, LV_PART_MAIN);
+}
+
+// Build the face on the (already created) wake blocker: it turns opaque black
+// and carries the labels and the hidden slider.
+static void aod_build()
+{
+    lv_obj_set_style_bg_color(s_wake_blocker, lv_color_black(), LV_PART_MAIN);
+    lv_obj_set_style_bg_opa(s_wake_blocker, LV_OPA_COVER, LV_PART_MAIN);
+
+    // Battery edge line under everything (no dim track: only the lit part).
+    if (s_aod_edge_n == 0) aod_edge_build_path();
+    s_aod_edge = aod_edge_line(s_wake_blocker, 0x9A9A9A);
+
+    s_aod_box = lv_obj_create(s_wake_blocker);
+    lv_obj_remove_style_all(s_aod_box);
+    lv_obj_set_size(s_aod_box, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(s_aod_box, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_flex_align(s_aod_box, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_clear_flag(s_aod_box, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(s_aod_box, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_set_style_pad_row(s_aod_box, 26, LV_PART_MAIN);
+
+    aod_mini_create(s_aod_temp, s_aod_box);   // top: temperature
+
+    // Same style as the main face: dot matrix when the Dot face shows dots.
+    s_aod_dots = clock_face == FACE_DOT && face_hour_font() == FACE_HOUR_DOTS;
+    if (s_aod_dots && !s_aod_buf) {
+        size_t bytes = (size_t)AOD_DOT_W * AOD_DOT_H * 4u;
+        s_aod_buf = (uint32_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM);
+        if (s_aod_buf) {
+            memset(s_aod_buf, 0, bytes);
+            memset(&s_aod_dsc, 0, sizeof s_aod_dsc);
+            s_aod_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+            s_aod_dsc.header.cf     = LV_COLOR_FORMAT_ARGB8888;
+            s_aod_dsc.header.w      = AOD_DOT_W;
+            s_aod_dsc.header.h      = AOD_DOT_H;
+            s_aod_dsc.header.stride = AOD_DOT_W * 4;
+            s_aod_dsc.data_size     = (uint32_t)bytes;
+            s_aod_dsc.data          = (const uint8_t *)s_aod_buf;
+        }
+    }
+    if (s_aod_dots && s_aod_buf) {
+        s_aod_img = lv_image_create(s_aod_box);
+        lv_image_set_src(s_aod_img, &s_aod_dsc);
+    } else {
+        s_aod_dots = false;              // font face, or no PSRAM: use the font
+        s_aod_time = lv_label_create(s_aod_box);
+        lv_obj_set_style_text_font(s_aod_time, &lv_font_montserrat_clock_116, LV_PART_MAIN);
+        lv_obj_set_style_text_color(s_aod_time, lv_color_hex(0xB4B4B4), LV_PART_MAIN);
+    }
+
+    s_aod_date = lv_label_create(s_aod_box);
+    lv_obj_set_style_text_font(s_aod_date, theme_text_font(28), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_aod_date, lv_color_hex(0x707070), LV_PART_MAIN);
+    lv_obj_set_style_text_letter_space(s_aod_date, 2, LV_PART_MAIN);
+
+    aod_mini_create(s_aod_pct, s_aod_box);    // bottom: battery %
+
+    // Same slide-to-confirm as the Notify shade: only a drag that starts on the
+    // knob counts, so a tap near the right end can't confirm.
+    s_aod_slider = lv_slider_create(s_wake_blocker);
+    lv_obj_set_size(s_aod_slider, 300, 44);
+    lv_obj_align(s_aod_slider, LV_ALIGN_BOTTOM_MID, 0, -70);
+    lv_slider_set_range(s_aod_slider, 0, 100);
+    lv_obj_set_style_radius(s_aod_slider, 22, LV_PART_MAIN);
+    lv_obj_set_style_radius(s_aod_slider, 22, LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_aod_slider, lv_color_make(0x22, 0x22, 0x22), LV_PART_MAIN);
+    lv_obj_set_style_bg_color(s_aod_slider, lv_color_make(0x55, 0x55, 0x55), LV_PART_INDICATOR);
+    lv_obj_set_style_bg_color(s_aod_slider, lv_color_white(), LV_PART_KNOB);
+    lv_obj_set_style_pad_all(s_aod_slider, 4, LV_PART_KNOB);
+    lv_obj_set_style_anim_duration(s_aod_slider, 200, LV_PART_MAIN);
+    lv_obj_add_flag(s_aod_slider, LV_OBJ_FLAG_ADV_HITTEST);
+    lv_obj_set_ext_click_area(s_aod_slider, 12);
+    lv_obj_clear_flag(s_aod_slider, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    lv_obj_add_event_cb(s_aod_slider, on_aod_slider, LV_EVENT_VALUE_CHANGED, NULL);
+    lv_obj_add_event_cb(s_aod_slider, on_aod_slider, LV_EVENT_PRESSING, NULL);
+    lv_obj_add_event_cb(s_aod_slider, on_aod_slider, LV_EVENT_RELEASED, NULL);
+    lv_obj_add_flag(s_aod_slider, LV_OBJ_FLAG_HIDDEN);
+
+    s_aod_hint = lv_label_create(s_aod_slider);
+    lv_obj_set_style_text_font(s_aod_hint, theme_text_font(16), LV_PART_MAIN);
+    lv_obj_set_style_text_color(s_aod_hint, lv_color_hex(0x9A9A9A), LV_PART_MAIN);
+    lv_label_set_text(s_aod_hint, "Slide to wake  >>");
+    lv_obj_center(s_aod_hint);
+
+    s_aod_slider_on = false;
+    aod_draw(true);   // fill the labels (its lv_refr_now pushes the first frame)
+}
+
+// 1 Hz from the loop: new minute -> redraw; idle slider -> hide.
+static void aod_tick()
+{
+    if (!s_aod) return;
+    if (s_aod_slider_on && !touch_is_down() && millis() - s_aod_slider_ms >= AOD_SLIDER_MS)
+        aod_hide_slider();
+    aod_draw(false);
+}
+
+void clock_screen_set_aod(bool on)
+{
+    s_aod_enabled = on;
+    if (!on && s_aod) dim_reset_activity();
+}
+
 static void on_wake_blocker_pressed(lv_event_t *)
 {
     s_touch_seen_ms = millis();
@@ -2679,7 +3087,8 @@ static void on_wake_blocker_pressed(lv_event_t *)
         Serial.printf("[dtap] 2nd tap gap=%lu ms\n", (unsigned long)(now - s_dtap_up_ms));
         dtap_reset();
         Serial.println("[dtap] wake");
-        dim_reset_activity();   // blocker stays until this finger lifts
+        if (s_aod) aod_show_slider();       // AOD: waking needs the slide too
+        else       dim_reset_activity();    // blocker stays until this finger lifts
         return;
     }
     if (s_dtap_pending)
@@ -2735,8 +3144,15 @@ static void display_off()
     lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_pressed,  LV_EVENT_PRESSED,    NULL);
     lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_released, LV_EVENT_RELEASED,   NULL);
     lv_obj_add_event_cb(s_wake_blocker, on_wake_blocker_lost,     LV_EVENT_PRESS_LOST, NULL);
+    if (s_aod_enabled && !s_low_batt_saver) {
+        // Always On: the panel stays lit at the dim level with the AOD face.
+        s_aod = true;
+        instance.setBrightness(s_dim_brightness);
+        aod_build();                     // draws one frame; the panel holds it
+    } else {
+        instance.sleepDisplay();
+    }
     lv_timer_pause(lv_display_get_refr_timer(lv_display_get_default()));
-    instance.sleepDisplay();
     // Nothing renders now: stretch a background BLE scan to ~15% duty and drop
     // the core clock to 80 MHz. Both are restored the moment the screen wakes.
     ble_scan_set_low_duty(true);
@@ -2748,16 +3164,25 @@ static void display_on()
 {
     if (!s_display_off) return;
     s_display_off = false;
+    bool was_aod = s_aod;
+    s_aod = false;
+    s_aod_slider_on = false;
+    // The AOD widgets are children of the wake blocker and die with it.
+    s_aod_box = s_aod_time = s_aod_date = s_aod_slider = s_aod_hint = s_aod_img = nullptr;
+    s_aod_pct.img = s_aod_temp.img = s_aod_edge = nullptr;
     // Restore full clock and scan responsiveness before repainting so the wake
     // frame renders at 240 MHz.
     cpu_set_low(false);
     ble_scan_set_low_duty(false);
     ans::set_link_low_power(false);
-    instance.wakeupDisplay();
+    if (!was_aod) instance.wakeupDisplay();   // the AOD panel never slept
     lv_timer_resume(lv_display_get_refr_timer(lv_display_get_default()));
     // A touch that is still down keeps the blocker until it lifts; any other
-    // wake source (button, motion, notification) drops it right away.
-    if (!touch_is_down()) drop_wake_blocker();
+    // wake source (button, motion, notification) drops it right away. The AOD
+    // face goes at once: hidden now so the wake frame below already shows the UI
+    // (the delete itself is async, safe from inside the slider's own event).
+    if (was_aod && s_wake_blocker) lv_obj_add_flag(s_wake_blocker, LV_OBJ_FLAG_HIDDEN);
+    if (was_aod || !touch_is_down()) drop_wake_blocker();
     lv_obj_invalidate(lv_screen_active());
     lv_refr_now(NULL);
 }
@@ -3246,7 +3671,8 @@ static void display_power_tick()
     // wins when both apply (shorter delay), since it exists to stretch the last
     // of the charge.
     uint32_t off_after = s_low_batt_saver ? LOW_BATT_OFF_AFTER_MS : AUTO_OFF_AFTER_MS;
-    if ((s_batt_saver || s_low_batt_saver) && s_is_dimmed && !s_display_off &&
+    // Always On takes the same path: dim -> AOD face instead of dim forever.
+    if ((s_batt_saver || s_low_batt_saver || s_aod_enabled) && s_is_dimmed && !s_display_off &&
         !notify_popup_is_showing() &&
         millis() - s_dim_input_ms >= off_after)
         display_off();
@@ -3611,7 +4037,8 @@ static void motion_wake_poll()
 
     float delta = fabsf(mag - s_motion_last_mag);
     s_motion_last_mag = mag;
-    if (delta >= s_motion_delta_g && (int32_t)(millis() - s_flip_mute_until) >= 0) {
+    // Not from the AOD face: it is there to be read without waking (double tap + slide).
+    if (!s_aod && delta >= s_motion_delta_g && (int32_t)(millis() - s_flip_mute_until) >= 0) {
         dim_reset_activity();
     }
 }
@@ -5100,6 +5527,7 @@ static const char *idle_sleep_blocker()
     if (alarm_is_ringing() && !alarm_is_quiet()) return "alarm";   // unattended: sleep after auto-quiet
     if (alarm_chime_is_active())       return "chime";   // timer / Find: sleep would mute it
     if (sfx_is_busy())                 return "sound";   // ~2 s at most: sleep would cut it
+    if (s_aod_slider_on)               return "aod";     // AOD slider up: keep the drag smooth
     if (touch_is_down() || dtap_waiting() ||
         millis() - s_touch_seen_ms < 700) return "touch";   // measure taps awake
     //if (s_motion_accel_started)        return "motion";
@@ -5392,6 +5820,11 @@ void loop()
     if (millis() - last_update_ms >= 1000 && !lvgl_priority) {
         last_update_ms = millis();
         update_clock();
+        aod_tick();                // AOD face: redraw on a new minute, hide an idle slider
+        // Outdoor temperature for the AOD face: hourly, only while the panel is
+        // off / AOD and the AOD option is on; a new value repaints at once.
+        if (weather_tick(s_display_off && s_aod_enabled, s_loc_valid, s_loc_lat, s_loc_lon) && s_aod)
+            aod_draw(true);
         argus_mode_indicator_refresh();   // Offense border flips to threat-red live
         alarm_tick();              // fires the alarm at the set time
         night_mode_tick();         // keep the haptic motor in step with the Night time window

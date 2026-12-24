@@ -49,3 +49,8 @@ void settings_set_brightness(int level, bool save);
 // persists it with the other settings (the file key is still "batt_saver").
 bool settings_get_auto_off_display();
 void settings_set_auto_off_display(bool on);
+
+// "Always On display" (Settings > Battery): instead of going black, the screen
+// shows a minimal clock at the Dimmed brightness. Persisted as "aod".
+bool settings_get_aod();
+void settings_set_aod(bool on);

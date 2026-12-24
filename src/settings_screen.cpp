@@ -46,6 +46,7 @@ void clock_screen_set_motion_wake(bool enabled);
 void clock_screen_set_motion_sensitivity(int level);   // 1 (big movement) .. 5 (small)
 void clock_screen_set_auto_brightness(bool on);        // follow the sun
 void clock_screen_set_battery_saver(bool on);          // "Auto turn off display": screen fully off 1 min after the dim
+void clock_screen_set_aod(bool on);                    // "Always On display": AOD face instead of black
 bool clock_screen_has_sun_location();                  // a GPS fix has been saved
 int clock_screen_sleep_pct();                          // % of uptime in idle light sleep
 const char *clock_screen_sleep_block();                // "ok" or why it stays awake
@@ -196,6 +197,7 @@ static lv_obj_t *auto_bright_val_label;
 // "Auto turn off display" (Settings > Battery). The switch itself lives on the
 // Battery screen; the value is kept here so it persists with the other settings.
 static bool s_auto_off_display = false;
+static bool s_aod_display      = false;   // "Always On display", same arrangement
 static lv_obj_t *s_night_hint = nullptr;   // "On" / "Off" readout on the Night time row
 static lv_obj_t *manual_time_switch;
 static lv_obj_t *manual_time_val_label;
@@ -524,6 +526,15 @@ void settings_set_auto_off_display(bool on)
 {
     s_auto_off_display = on;
     clock_screen_set_battery_saver(on);
+    settings_save_to_sd();
+}
+
+bool settings_get_aod() { return s_aod_display; }
+
+void settings_set_aod(bool on)
+{
+    s_aod_display = on;
+    clock_screen_set_aod(on);
     settings_save_to_sd();
 }
 
@@ -1728,6 +1739,7 @@ static void settings_save_to_sd()
     f.printf("motion_sens=%d\n",     (int)lv_slider_get_value(motion_sens_slider));
     f.printf("auto_bright=%d\n",     lv_obj_has_state(auto_bright_switch, LV_STATE_CHECKED) ? 1 : 0);
     f.printf("batt_saver=%d\n",      s_auto_off_display ? 1 : 0);   // key kept for saved files
+    f.printf("aod=%d\n",             s_aod_display ? 1 : 0);
     f.printf("manual_time=%d\n",     lv_obj_has_state(manual_time_switch, LV_STATE_CHECKED) ? 1 : 0);
     f.printf("screenshot=%d\n",      lv_obj_has_state(screenshot_switch,  LV_STATE_CHECKED) ? 1 : 0);
     f.printf("step_goal=%lu\n",      (unsigned long)health_get_step_goal());
@@ -1822,6 +1834,9 @@ void settings_screen_load()
         } else if (key == "batt_saver") {
             s_auto_off_display = b;
             clock_screen_set_battery_saver(b);
+        } else if (key == "aod") {
+            s_aod_display = b;
+            clock_screen_set_aod(b);
         } else if (key == "motion_wake") {
             apply_switch(motion_wake_switch, b);
             lv_label_set_text(motion_wake_val_label, b ? "On" : "Off");
