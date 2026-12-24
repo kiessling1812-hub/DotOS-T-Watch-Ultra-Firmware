@@ -117,6 +117,7 @@
 #include "sd_web_screen.h"       // Dot quick slot: SD over WiFi
 #include "http_requests.h"       // Dot quick slot: HTTP Requests
 #include "weather.h"             // AOD face: outdoor temperature from Home HQ
+#include "aod_runes.h"           // AOD face: rune line image (generated)
 // WiFi threat-detection pipeline (evil-twin + beacon-flood -> HADES-red + log).
 // ON, using PIGGYBACK activation (detect_pipeline.cpp): the pipeline attaches its
 // beacon consumer ONLY while another WiFi scan (Evil Twin / Flock / Pwn /
@@ -2741,6 +2742,9 @@ static constexpr int   AOD_EDGE_MAX   = 4 * (AOD_EDGE_STEPS + 1) + 2;
 struct AodMini { uint32_t *buf; lv_image_dsc_t dsc; lv_obj_t *img; };
 static AodMini   s_aod_pct  = {};             // battery %, under the date
 static AodMini   s_aod_temp = {};             // outdoor temperature, on top
+static uint32_t      *s_aod_runes_buf = nullptr;  // gold rune line, built once (PSRAM, ~42 KB)
+static lv_image_dsc_t s_aod_runes_dsc;
+static lv_obj_t      *s_aod_runes     = nullptr;
 static lv_obj_t *s_aod_edge       = nullptr;  // lit part = battery level
 static lv_point_precise_t s_aod_edge_all[AOD_EDGE_MAX];   // whole perimeter
 static lv_point_precise_t s_aod_edge_pts[AOD_EDGE_MAX];   // the lit part
@@ -2935,6 +2939,7 @@ static void aod_draw(bool force)
     int dx = (t.tm_min % 5) * 3 - 6;
     int dy = ((t.tm_min / 5) % 5) * 8 - 16;
     lv_obj_align(s_aod_box, LV_ALIGN_CENTER, dx, dy - 30);
+    if (s_aod_runes) lv_obj_align(s_aod_runes, LV_ALIGN_BOTTOM_MID, dx, -54 + dy / 2);
 
     if (!s_aod_slider_on) lv_refr_now(NULL);
 }
@@ -2973,6 +2978,29 @@ static void on_aod_slider(lv_event_t *e)
     lv_obj_set_style_text_opa(s_aod_hint, LV_OPA_COVER, LV_PART_MAIN);
 }
 
+// Rune line at the bottom of the AOD face: the alpha mask from aod_runes.h
+// painted gold once into a PSRAM buffer that is kept.
+static void aod_runes_create(lv_obj_t *parent)
+{
+    if (!s_aod_runes_buf) {
+        size_t n = (size_t)AOD_RUNES_W * AOD_RUNES_H;
+        s_aod_runes_buf = (uint32_t *)heap_caps_malloc(n * 4u, MALLOC_CAP_SPIRAM);
+        if (!s_aod_runes_buf) return;                 // no PSRAM: no runes
+        for (size_t i = 0; i < n; i++)
+            s_aod_runes_buf[i] = ((uint32_t)kAodRunesA8[i] << 24) | 0xC8A24Au;
+        memset(&s_aod_runes_dsc, 0, sizeof s_aod_runes_dsc);
+        s_aod_runes_dsc.header.magic  = LV_IMAGE_HEADER_MAGIC;
+        s_aod_runes_dsc.header.cf     = LV_COLOR_FORMAT_ARGB8888;
+        s_aod_runes_dsc.header.w      = AOD_RUNES_W;
+        s_aod_runes_dsc.header.h      = AOD_RUNES_H;
+        s_aod_runes_dsc.header.stride = AOD_RUNES_W * 4;
+        s_aod_runes_dsc.data_size     = (uint32_t)(n * 4u);
+        s_aod_runes_dsc.data          = (const uint8_t *)s_aod_runes_buf;
+    }
+    s_aod_runes = lv_image_create(parent);
+    lv_image_set_src(s_aod_runes, &s_aod_runes_dsc);
+}
+
 // Build the face on the (already created) wake blocker: it turns opaque black
 // and carries the labels and the hidden slider.
 static void aod_build()
@@ -2983,6 +3011,7 @@ static void aod_build()
     // Battery edge line under everything (no dim track: only the lit part).
     if (s_aod_edge_n == 0) aod_edge_build_path();
     s_aod_edge = aod_edge_line(s_wake_blocker, 0x9A9A9A);
+    aod_runes_create(s_wake_blocker);        // rune line at the bottom
 
     s_aod_box = lv_obj_create(s_wake_blocker);
     lv_obj_remove_style_all(s_aod_box);
@@ -3170,6 +3199,7 @@ static void display_on()
     // The AOD widgets are children of the wake blocker and die with it.
     s_aod_box = s_aod_time = s_aod_date = s_aod_slider = s_aod_hint = s_aod_img = nullptr;
     s_aod_pct.img = s_aod_temp.img = s_aod_edge = nullptr;
+    s_aod_runes = nullptr;
     // Restore full clock and scan responsiveness before repainting so the wake
     // frame renders at 240 MHz.
     cpu_set_low(false);
