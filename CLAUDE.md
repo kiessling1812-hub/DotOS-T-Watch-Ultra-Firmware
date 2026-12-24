@@ -86,6 +86,8 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
   amber 20-50%, red < 20%, green on the charger.
   Gold rune line at the bottom (original elvish-style cursive, not a copy of the Ring text):
   alpha mask `src/aod_runes.h`, regenerate with `python tools/gen_aod_runes.py` (needs Edge + Pillow).
+  Running timer: 36-dot arc along the top corners (lit = time left, `timer_progress()`), minutes
+  in place of the temperature; last minute amber, in seconds. Only the top repaints when it changes.
 - Weather fetch runs only with AOD on, panel off/AOD, WiFi free and Notify off; uses the saved GPS
   fix (NVS `argusloc`, shared with Auto brightness), rounded to 0.1 deg. No fix ever -> "--".
 - Facewatch and Dot-face tiles live only in NVS; `boot_guard` wipes NVS after 3 failed boots.

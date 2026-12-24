@@ -2897,6 +2897,102 @@ static lv_timer_t *refr_timer() { return lv_display_get_refr_timer(lv_display_ge
 
 // Redraw the time if the minute changed (or force). Pushes one frame unless the
 // slider is up (then the running refresh timer draws it anyway).
+// ---- Timer arc (Always On): dots along the top corners, lit = time left ----
+static constexpr int      AOD_TARC_N     = 36;
+static constexpr int      AOD_TARC_INSET = 30;    // inside the battery line (inset 14)
+static constexpr int      AOD_TARC_R     = 86;    // corner radius
+static constexpr int      AOD_TARC_YMAX  = 118;   // arc ends on both sides, above the time
+static constexpr int      AOD_TARC_DOT   = 5;     // dot diameter
+static constexpr uint32_t AOD_TARC_CYAN  = 0x5AB4C8;
+static constexpr uint32_t AOD_TARC_AMBER = 0xD9A030;   // last minute
+static constexpr uint32_t AOD_TARC_DIM   = 0x2A2A2A;   // time already gone
+static lv_obj_t *s_aod_tarc[AOD_TARC_N] = {};
+static int       s_aod_tarc_key = -1;   // what is drawn now (lit dots, number, colour)
+
+// Point at distance s along the arc: up the left side, over the top, down the right.
+static void aod_tarc_point(float s, float *x, float *y)
+{
+    const float W  = (float)lv_display_get_horizontal_resolution(NULL);
+    const float i  = AOD_TARC_INSET, r = AOD_TARC_R;
+    const float L1 = AOD_TARC_YMAX - (i + r), A = (float)M_PI_2 * r, L2 = W - 2 * i - 2 * r;
+    if (s < L1) { *x = i; *y = AOD_TARC_YMAX - s; return; }
+    s -= L1;
+    if (s < A) { float a = (float)M_PI + s / r; *x = i + r + r * cosf(a); *y = i + r + r * sinf(a); return; }
+    s -= A;
+    if (s < L2) { *x = i + r + s; *y = i; return; }
+    s -= L2;
+    if (s < A) { float a = 1.5f * (float)M_PI + s / r; *x = W - i - r + r * cosf(a); *y = i + r + r * sinf(a); return; }
+    s -= A;
+    *x = W - i; *y = i + r + s;
+}
+
+static void aod_tarc_create(lv_obj_t *parent)
+{
+    const float W     = (float)lv_display_get_horizontal_resolution(NULL);
+    const float r     = AOD_TARC_R;
+    const float total = 2 * (AOD_TARC_YMAX - (AOD_TARC_INSET + r)) + (float)M_PI * r
+                      + (W - 2 * AOD_TARC_INSET - 2 * r);
+    for (int k = 0; k < AOD_TARC_N; k++) {
+        float x, y;
+        aod_tarc_point(total * k / (AOD_TARC_N - 1), &x, &y);
+        lv_obj_t *d = lv_obj_create(parent);
+        lv_obj_remove_style_all(d);
+        lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);   // taps go to the wake blocker
+        lv_obj_set_size(d, AOD_TARC_DOT, AOD_TARC_DOT);
+        lv_obj_set_style_radius(d, LV_RADIUS_CIRCLE, LV_PART_MAIN);
+        lv_obj_set_style_bg_opa(d, LV_OPA_COVER, LV_PART_MAIN);
+        lv_obj_set_pos(d, (int)lroundf(x) - AOD_TARC_DOT / 2, (int)lroundf(y) - AOD_TARC_DOT / 2);
+        lv_obj_add_flag(d, LV_OBJ_FLAG_HIDDEN);
+        s_aod_tarc[k] = d;
+    }
+    s_aod_tarc_key = -1;
+}
+
+// Timer arc state now: lit dots, number, last minute. -1 = no timer running.
+static int aod_tarc_state(int *lit, int *num, bool *last)
+{
+    uint32_t left, total;
+    if (!timer_progress(&left, &total) || total == 0) return -1;
+    *last = left < 60000;
+    if (*last) {
+        *num = (int)((left + 999) / 1000);
+        *lit = (int)((left * AOD_TARC_N + 59999) / 60000);
+    } else {
+        *num = (int)((left + 59999) / 60000);
+        *lit = (int)(((uint64_t)left * AOD_TARC_N + total - 1) / total);
+    }
+    if (*lit > AOD_TARC_N) *lit = AOD_TARC_N;
+    return (*lit << 16) | (*num << 1) | (*last ? 1 : 0);
+}
+
+// Top of the face: the running timer (arc + number) or, with no timer, the
+// outdoor temperature.
+static void aod_top_paint()
+{
+    char buf[12];
+    int lit = 0, num = 0; bool last = false;
+    int key = aod_tarc_state(&lit, &num, &last);
+    uint32_t c = last ? AOD_TARC_AMBER : AOD_TARC_CYAN;
+    if (key >= 0) {
+        snprintf(buf, sizeof buf, "%d", num);
+        aod_mini_paint(s_aod_temp, buf, 0xFF000000u | c);
+    } else {
+        // Temperature from Home HQ, "--" when unknown or older than 3 h.
+        int32_t tc;
+        if (weather_temp_c(&tc)) snprintf(buf, sizeof buf, "%ldo", (long)tc);
+        else                     snprintf(buf, sizeof buf, "--");
+        aod_mini_paint(s_aod_temp, buf, 0xFF9A9A9Au);
+    }
+    if (s_aod_tarc[0] && key != s_aod_tarc_key) {
+        for (int k = 0; k < AOD_TARC_N; k++) {
+            if (key < 0) { lv_obj_add_flag(s_aod_tarc[k], LV_OBJ_FLAG_HIDDEN); continue; }
+            lv_obj_set_style_bg_color(s_aod_tarc[k], lv_color_hex(k < lit ? c : AOD_TARC_DIM), LV_PART_MAIN);
+            lv_obj_clear_flag(s_aod_tarc[k], LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+    s_aod_tarc_key = key;
+}
+
 static void aod_draw(bool force)
 {
     if (!s_aod_time && !s_aod_img) return;
@@ -2927,11 +3023,8 @@ static void aod_draw(bool force)
     aod_mini_paint(s_aod_pct, buf, bc);
     aod_edge_set(pct, bc);
 
-    // Temperature on top: from Home HQ, "--" when unknown or older than 3 h.
-    int32_t tc;
-    if (weather_temp_c(&tc)) snprintf(buf, sizeof buf, "%ldo", (long)tc);
-    else                     snprintf(buf, sizeof buf, "--");
-    aod_mini_paint(s_aod_temp, buf, 0xFF9A9A9Au);
+    // Top: running timer (arc + number) or the outdoor temperature.
+    aod_top_paint();
 
     // Burn-in guard: walk the block over a 5x5 grid of 8 px steps, one per minute.
     // Smaller horizontal walk: the dot time spans most of the width, so a
@@ -3012,6 +3105,7 @@ static void aod_build()
     if (s_aod_edge_n == 0) aod_edge_build_path();
     s_aod_edge = aod_edge_line(s_wake_blocker, 0x9A9A9A);
     aod_runes_create(s_wake_blocker);        // rune line at the bottom
+    aod_tarc_create(s_wake_blocker);         // timer arc, hidden until a timer runs
 
     s_aod_box = lv_obj_create(s_wake_blocker);
     lv_obj_remove_style_all(s_aod_box);
@@ -3096,6 +3190,13 @@ static void aod_tick()
     if (s_aod_slider_on && !touch_is_down() && millis() - s_aod_slider_ms >= AOD_SLIDER_MS)
         aod_hide_slider();
     aod_draw(false);
+    // Running timer: repaint its arc/number as soon as they change, not only on
+    // the clock's minute (in the last minute: every second). Only the top redraws.
+    int lit, num; bool last;
+    if (aod_tarc_state(&lit, &num, &last) != s_aod_tarc_key) {
+        aod_top_paint();
+        if (!s_aod_slider_on) lv_refr_now(NULL);
+    }
 }
 
 void clock_screen_set_aod(bool on)
@@ -3200,6 +3301,7 @@ static void display_on()
     s_aod_box = s_aod_time = s_aod_date = s_aod_slider = s_aod_hint = s_aod_img = nullptr;
     s_aod_pct.img = s_aod_temp.img = s_aod_edge = nullptr;
     s_aod_runes = nullptr;
+    memset(s_aod_tarc, 0, sizeof s_aod_tarc);
     // Restore full clock and scan responsiveness before repainting so the wake
     // frame renders at 240 MHz.
     cpu_set_low(false);
