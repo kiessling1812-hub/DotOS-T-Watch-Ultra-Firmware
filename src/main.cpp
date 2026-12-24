@@ -116,6 +116,7 @@
 #include "ota_screen.h"          // Dot quick slot: Firmware OTA
 #include "sd_web_screen.h"       // Dot quick slot: SD over WiFi
 #include "http_requests.h"       // Dot quick slot: HTTP Requests
+#include "weather.h"             // AOD face: outdoor temperature from Home HQ
 // WiFi threat-detection pipeline (evil-twin + beacon-flood -> HADES-red + log).
 // ON, using PIGGYBACK activation (detect_pipeline.cpp): the pipeline attaches its
 // beacon consumer ONLY while another WiFi scan (Evil Twin / Flock / Pwn /
@@ -2744,9 +2745,6 @@ static lv_obj_t *s_aod_edge       = nullptr;  // lit part = battery level
 static lv_point_precise_t s_aod_edge_all[AOD_EDGE_MAX];   // whole perimeter
 static lv_point_precise_t s_aod_edge_pts[AOD_EDGE_MAX];   // the lit part
 static int s_aod_edge_n = 0;
-// Outdoor temperature in C; INT32_MIN = unknown, shown as "--". The weather
-// fetch (next step) will set it.
-static int32_t s_aod_temp_c = INT32_MIN;
 
 // Extra 5x7 glyphs in the same encoding as dot_font_5x7.
 static const uint8_t kAodMinus[7]   = {  0,  0,  0, 14, 0,  0,  0 };
@@ -2925,9 +2923,10 @@ static void aod_draw(bool force)
     aod_mini_paint(s_aod_pct, buf, bc);
     aod_edge_set(pct, bc);
 
-    // Temperature on top ("--" until the weather fetch fills it in).
-    if (s_aod_temp_c == INT32_MIN) snprintf(buf, sizeof buf, "--");
-    else                           snprintf(buf, sizeof buf, "%ldo", (long)s_aod_temp_c);
+    // Temperature on top: from Home HQ, "--" when unknown or older than 3 h.
+    int32_t tc;
+    if (weather_temp_c(&tc)) snprintf(buf, sizeof buf, "%ldo", (long)tc);
+    else                     snprintf(buf, sizeof buf, "--");
     aod_mini_paint(s_aod_temp, buf, 0xFF9A9A9Au);
 
     // Burn-in guard: walk the block over a 5x5 grid of 8 px steps, one per minute.
@@ -5822,6 +5821,10 @@ void loop()
         last_update_ms = millis();
         update_clock();
         aod_tick();                // AOD face: redraw on a new minute, hide an idle slider
+        // Outdoor temperature for the AOD face: hourly, only while the panel is
+        // off / AOD and the AOD option is on; a new value repaints at once.
+        if (weather_tick(s_display_off && s_aod_enabled, s_loc_valid, s_loc_lat, s_loc_lon) && s_aod)
+            aod_draw(true);
         argus_mode_indicator_refresh();   // Offense border flips to threat-red live
         alarm_tick();              // fires the alarm at the set time
         night_mode_tick();         // keep the haptic motor in step with the Night time window
