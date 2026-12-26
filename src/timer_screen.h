@@ -11,6 +11,8 @@ bool timer_screen_is_active();
 // "the timer is running."
 bool timer_is_running();
 
-// Countdown left and the total it started from (ms), for the Always On face.
+// Timer arc for the Always On face, drawn with n dots: lit dots (share of time
+// left; in the last minute n dots = 60 s), the number to show (minutes, or
+// seconds in the last minute) and whether it is the last minute.
 // False unless a countdown is running (paused / idle / expired: false).
-bool timer_progress(uint32_t *left_ms, uint32_t *total_ms);
+bool timer_arc_state(int n, int *lit, int *num, bool *last);
