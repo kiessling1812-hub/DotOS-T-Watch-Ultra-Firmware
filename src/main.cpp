@@ -35,6 +35,7 @@
 #include "timezone.h"
 #include "clock_time.h"
 #include "dot_font_5x7.h"   // ARGUS-Design-OS "Dot" face 5x7 dot-matrix digits
+#include "dot_draw.h"       // dot time geometry, disc stamper, timer arc (shared with Timer)
 #include "sun_elevation.h" // solar elevation for automatic day/night brightness
 #include <Preferences.h>
 #include "detector_toggle.h" // shared detector on/off + NVS persistence (Dot badges, Tools)
@@ -443,42 +444,8 @@ static inline lv_color_t dot_red()       { return lv_color_hex(0xE02020); }
 static inline lv_color_t dot_bg()        { return lv_color_hex(0x000000); }
 static inline lv_color_t dot_seg_empty() { return lv_color_hex(0x3A3A3A); }
 
-// Dot-matrix time raster geometry, in the native 410x502 face space straight
-// from docs/dotface/dotface_final.svg. The raster is an ARGB8888 image (exact
-// colours, no RGB565 byte-swap surprises on the strict palette) that covers the
-// HH:MM block; only lit dots are opaque, the rest stays transparent so the face
-// background shows through.
-static constexpr int   DOT_TIME_X    = 44;      // raster origin on the face
-static constexpr int   DOT_TIME_Y    = 184;
-static constexpr int   DOT_TIME_W    = 308;     // covers x 44..352
-static constexpr int   DOT_TIME_H    = 96;      // covers y 184..280
-static constexpr int   DOT_CELL      = 14;      // grid pitch
-static constexpr int   DOT_ROW_Y0    = 190;     // top-row centre y
-static constexpr float DOT_DIGIT_X[4] = { 50.0f, 119.44f, 220.24f, 289.68f };
-static constexpr float DOT_COLON_X   = 197.84f;
-static constexpr int   DOT_COLON_Y0  = 218;
-static constexpr int   DOT_COLON_Y1  = 246;
-static constexpr float DOT_R         = 5.2f;    // digit dot radius
-static constexpr float DOT_COLON_R   = 4.42f;   // colon dot radius
-
-// Stamp one filled anti-aliasing-free disc into an ARGB8888 buffer. Centre is
-// in raster-local pixels; out-of-range pixels are skipped.
-static void dot_plot_disc(uint32_t *buf, int w, int h,
-                          float cx, float cy, float r, uint32_t argb)
-{
-    int x0 = (int)floorf(cx - r), x1 = (int)ceilf(cx + r);
-    int y0 = (int)floorf(cy - r), y1 = (int)ceilf(cy + r);
-    float r2 = r * r;
-    for (int y = y0; y <= y1; y++) {
-        if (y < 0 || y >= h) continue;
-        for (int x = x0; x <= x1; x++) {
-            if (x < 0 || x >= w) continue;
-            float dx = (float)x + 0.5f - cx;
-            float dy = (float)y + 0.5f - cy;
-            if (dx * dx + dy * dy <= r2) buf[y * w + x] = argb;
-        }
-    }
-}
+// Dot time raster geometry (DOT_TIME_*, DOT_DIGIT_X, ...) and dot_plot_disc()
+// live in dot_draw.h: the Timer screen draws the same digits.
 
 // Stamp a thick line segment (rounded caps) into an ARGB8888 buffer, by the
 // distance from each pixel to the segment. Coordinates are raster-local.
@@ -2898,43 +2865,20 @@ static lv_timer_t *refr_timer() { return lv_display_get_refr_timer(lv_display_ge
 // Redraw the time if the minute changed (or force). Pushes one frame unless the
 // slider is up (then the running refresh timer draws it anyway).
 // ---- Timer arc (Always On): dots along the top corners, lit = time left ----
-static constexpr int      AOD_TARC_N     = 36;
-static constexpr int      AOD_TARC_INSET = 30;    // inside the battery line (inset 14)
-static constexpr int      AOD_TARC_R     = 86;    // corner radius
-static constexpr int      AOD_TARC_YMAX  = 118;   // arc ends on both sides, above the time
+// Geometry and colours are shared with the Timer screen (dot_draw.h).
+static constexpr int      AOD_TARC_N     = DOT_TARC_N;
 static constexpr int      AOD_TARC_DOT   = 5;     // dot diameter
-static constexpr uint32_t AOD_TARC_CYAN  = 0x5AB4C8;
-static constexpr uint32_t AOD_TARC_AMBER = 0xD9A030;   // last minute
-static constexpr uint32_t AOD_TARC_DIM   = 0x2A2A2A;   // time already gone
+static constexpr uint32_t AOD_TARC_CYAN  = DOT_TARC_CYAN;
+static constexpr uint32_t AOD_TARC_AMBER = DOT_TARC_AMBER;   // last minute
+static constexpr uint32_t AOD_TARC_DIM   = DOT_TARC_DIM;     // time already gone
 static lv_obj_t *s_aod_tarc[AOD_TARC_N] = {};
 static int       s_aod_tarc_key = -1;   // what is drawn now (lit dots, number, colour)
 
-// Point at distance s along the arc: up the left side, over the top, down the right.
-static void aod_tarc_point(float s, float *x, float *y)
-{
-    const float W  = (float)lv_display_get_horizontal_resolution(NULL);
-    const float i  = AOD_TARC_INSET, r = AOD_TARC_R;
-    const float L1 = AOD_TARC_YMAX - (i + r), A = (float)M_PI_2 * r, L2 = W - 2 * i - 2 * r;
-    if (s < L1) { *x = i; *y = AOD_TARC_YMAX - s; return; }
-    s -= L1;
-    if (s < A) { float a = (float)M_PI + s / r; *x = i + r + r * cosf(a); *y = i + r + r * sinf(a); return; }
-    s -= A;
-    if (s < L2) { *x = i + r + s; *y = i; return; }
-    s -= L2;
-    if (s < A) { float a = 1.5f * (float)M_PI + s / r; *x = W - i - r + r * cosf(a); *y = i + r + r * sinf(a); return; }
-    s -= A;
-    *x = W - i; *y = i + r + s;
-}
-
 static void aod_tarc_create(lv_obj_t *parent)
 {
-    const float W     = (float)lv_display_get_horizontal_resolution(NULL);
-    const float r     = AOD_TARC_R;
-    const float total = 2 * (AOD_TARC_YMAX - (AOD_TARC_INSET + r)) + (float)M_PI * r
-                      + (W - 2 * AOD_TARC_INSET - 2 * r);
     for (int k = 0; k < AOD_TARC_N; k++) {
         float x, y;
-        aod_tarc_point(total * k / (AOD_TARC_N - 1), &x, &y);
+        dot_tarc_xy(k, &x, &y);
         lv_obj_t *d = lv_obj_create(parent);
         lv_obj_remove_style_all(d);
         lv_obj_clear_flag(d, LV_OBJ_FLAG_CLICKABLE);   // taps go to the wake blocker
@@ -2951,17 +2895,7 @@ static void aod_tarc_create(lv_obj_t *parent)
 // Timer arc state now: lit dots, number, last minute. -1 = no timer running.
 static int aod_tarc_state(int *lit, int *num, bool *last)
 {
-    uint32_t left, total;
-    if (!timer_progress(&left, &total) || total == 0) return -1;
-    *last = left < 60000;
-    if (*last) {
-        *num = (int)((left + 999) / 1000);
-        *lit = (int)((left * AOD_TARC_N + 59999) / 60000);
-    } else {
-        *num = (int)((left + 59999) / 60000);
-        *lit = (int)(((uint64_t)left * AOD_TARC_N + total - 1) / total);
-    }
-    if (*lit > AOD_TARC_N) *lit = AOD_TARC_N;
+    if (!timer_arc_state(AOD_TARC_N, lit, num, last)) return -1;
     return (*lit << 16) | (*num << 1) | (*last ? 1 : 0);
 }
 
