@@ -107,3 +107,8 @@ FastAPI server on a Raspberry Pi. The watch calls: `GET /requests.txt?token=`, `
 `GET /weather?token=&lat=&lon=` (plain-text whole degrees C, from Open-Meteo, cached 15 min),
 `GET /movies/status?token=` (one line `state|name|%|done_gb|total_gb|MB/s|min_left|queued`),
 `POST /hue/{on,off,blink}`, `POST /nfc/{uid}?token=`. Plain-text replies are shown on the watch.
+
+## Home network diagram
+Memo board of all home nodes and links: https://whimsical.com/GFDYZpnVgpu5bvYUw5SEsj
+(Pi red, PC blue, NAS green, watch yellow). When a change adds or changes a node, route, token,
+env var, port or deploy step, update the board (flowchart + secrets table) in the same task.
