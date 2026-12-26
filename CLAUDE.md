@@ -26,7 +26,7 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - Host unit tests (pure logic, no watch): `bash test/run.sh`. Add a test there for new pure logic.
   Needs MinGW `g++` (MSYS2 under `C:\msys64`); not installed on the main PC as of 2026-12, so say so
   when tests could not run.
-- Flash budget: app slot is 4 MB, build is ~79%. Mention it if a change adds a lot.
+- Flash budget: app slot is 4 MB, build is ~81%. Mention it if a change adds a lot.
 
 ## Branches
 - For each new task create a feature branch from `my-dotos` (e.g. `nfc-settings-toggle`).
@@ -41,6 +41,9 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 - `radio_link.{h,cpp}`: shared Wi-Fi session (pauses BLE → Wi-Fi → restores).
 - `http_requests.{h,cpp}`: HTTP Requests app, hacker animation, ACCESS GRANTED/DENIED.
 - `hue_screen.{h,cpp}`: Hue rooms/lights via Home HQ.
+- `movie_sync_screen.{h,cpp}`: Movie Sync app, download progress of the NAS (Bitport -> NAS)
+  via `GET {hq}/movies/status` every 5 s while open; WiFi off after 3 min without touches.
+  Reply parser in header-only `movie_status.h` (host test `test_movie_status.cpp`).
 - `weather.{h,cpp}`: hourly outdoor temperature for the Always On face (`GET {hq}/weather`), reply
   parser in header-only `weather_reply.h` (host test `test_weather_reply.cpp`).
 - `nfc_screen.{h,cpp}`: NFC screen + background wake-up mode (`nfc_bg_*`), sends `POST {hq}/nfc/{UID}`.
@@ -102,4 +105,5 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
 ## Home HQ (separate private repo)
 FastAPI server on a Raspberry Pi. The watch calls: `GET /requests.txt?token=`, `GET /hue/status`,
 `GET /weather?token=&lat=&lon=` (plain-text whole degrees C, from Open-Meteo, cached 15 min),
+`GET /movies/status?token=` (one line `state|name|%|done_gb|total_gb|MB/s|min_left|queued`),
 `POST /hue/{on,off,blink}`, `POST /nfc/{uid}?token=`. Plain-text replies are shown on the watch.
