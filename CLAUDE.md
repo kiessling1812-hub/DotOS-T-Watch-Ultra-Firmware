@@ -49,6 +49,10 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
   `drain_stats.h` (battery drain tracker), `boot_guard.cpp`, `boot_prefs.cpp`.
 - `flip_rec_screen.{h,cpp}`: Flip Rec app, labelled accel/gyro samples to `/FlipRec/*.csv` on SD
   (for tuning flip-to-off; the folder is git-ignored).
+- `timer_screen.{h,cpp}`: Timer app in the Always On style (dot arc on top, dot-matrix MM:SS,
+  outlined buttons); `timer_arc_state()` feeds the AOD arc too.
+- `dot_draw.h`: shared dot drawing — Dot-face time geometry, `dot_plot_disc()`, timer arc path
+  `dot_tarc_xy()` (Dot face, AOD, Timer). Change the arc here, not in each screen.
 - `lib/LilyGoLib` — board library (we patched it: `resumeIrqsAfterSleep()`). `lib/NFC-RFAL-fork`, `lib/ST25R3916-fork`.
 - Partitions: `boards/partitions_argus_16mb.csv`.
 
@@ -86,8 +90,9 @@ Arduino framework + LVGL, built with PlatformIO in VS Code on Windows.
   amber 20-50%, red < 20%, green on the charger.
   Gold rune line at the bottom (original elvish-style cursive, not a copy of the Ring text):
   alpha mask `src/aod_runes.h`, regenerate with `python tools/gen_aod_runes.py` (needs Edge + Pillow).
-  Running timer: 36-dot arc along the top corners (lit = time left, `timer_progress()`), minutes
+  Running timer: 36-dot arc along the top corners (lit = time left, `timer_arc_state()`), minutes
   in place of the temperature; last minute amber, in seconds. Only the top repaints when it changes.
+  Arc geometry/colours live in dot_draw.h (shared with the Timer screen).
 - Weather fetch runs only with AOD on, panel off/AOD, WiFi free and Notify off; uses the saved GPS
   fix (NVS `argusloc`, shared with Auto brightness), rounded to 0.1 deg. No fix ever -> "--".
 - Facewatch and Dot-face tiles live only in NVS; `boot_guard` wipes NVS after 3 failed boots.
