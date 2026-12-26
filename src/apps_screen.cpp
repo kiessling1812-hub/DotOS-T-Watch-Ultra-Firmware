@@ -74,6 +74,7 @@ void sun_moon_screen_show();
 void health_screen_show();
 void flashlight_screen_show();
 void http_requests_show();
+void movie_sync_screen_show();
 void settings_screen_show();
 void ota_screen_show();
 void sd_web_screen_show();
@@ -143,6 +144,7 @@ const Entry ENTRIES[] = {
     L("HexHound",         CAT_APPS, pet_screen_show),
     L("Flashlight",       CAT_APPS, flashlight_screen_show),
     L("HTTP Requests",    CAT_APPS, http_requests_show),
+    L("Movie Sync",       CAT_APPS, movie_sync_screen_show),
     L("Firmware OTA",     CAT_APPS, ota_screen_show),
     L("SD over WiFi",     CAT_APPS, sd_web_screen_show),
     L("Meshtastic",       CAT_COMMS, meshtastic_screen_show),
